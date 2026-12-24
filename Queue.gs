@@ -1,0 +1,269 @@
+/**
+ * 背景工作佇列。每個工作分成幾步，每一步最多呼叫 AI 一次，做完就記錄進度，
+ * 所以就算執行被中斷，下次也會從同一步繼續。
+ */
+
+const EXAM_STEPS = ['準備檔案', '拆題與範圍', '錯字與語句', '排版與檢核', '完成'];
+const TEXTBOOK_STEPS = ['整理教材'];
+const MAX_TRIES = 3;
+/** 超過這個時間就不再開始新的一步，留時間給最長 AI_TIMEOUT_SECONDS 的呼叫 */
+const START_BUDGET_MS = 120 * 1000;
+const RUNNER_LEASE_MS = 7 * 60 * 1000;
+
+const JOB = { WAIT: '等待', RUN: '執行中', DONE: '完成', FAIL: '失敗', CANCEL: '取消' };
+
+function enqueue_(kind, targetId) {
+  append_(SHEET.JOBS, {
+    工作ID: newId_('J'), 種類: kind, 對象ID: targetId, 步驟: 0, 狀態: JOB.WAIT, 嘗試次數: 0, 更新時間: now_(), 訊息: '',
+  });
+}
+
+function cancelJobs_(targetId) {
+  where_(SHEET.JOBS, '對象ID', targetId).forEach(function (j) {
+    if (j['狀態'] === JOB.WAIT || j['狀態'] === JOB.RUN) update_(SHEET.JOBS, j['工作ID'], { 狀態: JOB.CANCEL, 更新時間: now_() });
+  });
+}
+
+/** 一次性的觸發條件，讓上傳後很快開始；另有每 10 分鐘的固定觸發當保險 */
+function wakeQueue_() {
+  const props = PropertiesService.getScriptProperties();
+  if (props.getProperty('WAKE_TRIGGER_ID')) return;
+  const t = ScriptApp.newTrigger('runQueue').timeBased().after(1000).create();
+  props.setProperty('WAKE_TRIGGER_ID', t.getUniqueId());
+}
+
+function clearWakeTrigger_() {
+  const props = PropertiesService.getScriptProperties();
+  const id = props.getProperty('WAKE_TRIGGER_ID');
+  if (!id) return;
+  ScriptApp.getProjectTriggers().forEach(function (t) { if (t.getUniqueId() === id) ScriptApp.deleteTrigger(t); });
+  props.deleteProperty('WAKE_TRIGGER_ID');
+}
+
+function installSweeper_() {
+  const props = PropertiesService.getScriptProperties();
+  const id = props.getProperty('SWEEP_TRIGGER_ID');
+  const alive = id && ScriptApp.getProjectTriggers().some(function (t) { return t.getUniqueId() === id; });
+  if (alive) return;
+  const t = ScriptApp.newTrigger('runQueue').timeBased().everyMinutes(10).create();
+  props.setProperty('SWEEP_TRIGGER_ID', t.getUniqueId());
+}
+
+/** 觸發條件進入點。也可能被網頁呼叫，所以非管理者一律拒絕。 */
+function runQueue() {
+  const caller = currentEmail_();
+  if (caller && !isAdmin_(caller)) throw new Error('沒有權限');
+  const props = PropertiesService.getScriptProperties();
+  const started = Date.now();
+  const mine = withLock_(function () {
+    clearWakeTrigger_();
+    if (Number(props.getProperty('RUNNER_UNTIL') || 0) > started) return false;
+    props.setProperty('RUNNER_UNTIL', String(started + RUNNER_LEASE_MS));
+    // 取得執行權時不會有別人在跑，仍標示「執行中」的是上次被中斷的工作
+    where_(SHEET.JOBS, '狀態', JOB.RUN).forEach(function (j) { retryOrFail_(j, '上次執行被中斷', false); });
+    return true;
+  });
+  if (!mine) return;
+  let more = false;
+  try {
+    while (true) {
+      const job = withLock_(function () {
+        const next = where_(SHEET.JOBS, '狀態', JOB.WAIT)[0];
+        if (!next || Date.now() - started > START_BUDGET_MS) { more = !!next; return null; }
+        update_(SHEET.JOBS, next['工作ID'], { 狀態: JOB.RUN, 更新時間: now_() });
+        return next;
+      });
+      if (!job) break;
+      runStep_(job);
+    }
+  } finally {
+    withLock_(function () {
+      props.deleteProperty('RUNNER_UNTIL');
+      if (more) wakeQueue_();
+    });
+  }
+}
+
+function runStep_(job) {
+  const id = job['工作ID'];
+  const steps = job['種類'] === '教材' ? TEXTBOOK_STEPS : EXAM_STEPS;
+  const step = Number(job['步驟']);
+  try {
+    // apply 在鎖內寫入結果，這時才確認工作沒有因為教師上傳新版而取消
+    const apply = job['種類'] === '教材' ? textbookStep_(job['對象ID']) : examStep_(job['對象ID'], steps[step]);
+    withLock_(function () {
+      if (find_(SHEET.JOBS, id)['狀態'] !== JOB.RUN) return;
+      apply();
+      const last = step === steps.length - 1;
+      update_(SHEET.JOBS, id, { 步驟: last ? step : step + 1, 狀態: last ? JOB.DONE : JOB.WAIT, 嘗試次數: 0, 更新時間: now_(), 訊息: '' });
+    });
+  } catch (e) {
+    withLock_(function () {
+      const cur = find_(SHEET.JOBS, id);
+      if (cur['狀態'] === JOB.RUN) retryOrFail_(cur, e.message, e.fatal);
+    });
+  }
+}
+
+function retryOrFail_(job, message, fatal) {
+  const tries = Number(job['嘗試次數']) + 1;
+  const failed = !!fatal || tries >= MAX_TRIES;
+  update_(SHEET.JOBS, job['工作ID'], { 狀態: failed ? JOB.FAIL : JOB.WAIT, 嘗試次數: tries, 更新時間: now_(), 訊息: message });
+  if (!failed) return;
+  if (job['種類'] === '教材') {
+    update_(SHEET.TEXTBOOKS, job['對象ID'], { 狀態: '失敗', 說明: message });
+  } else {
+    setVersionStatus_(job['對象ID'], STATUS.FAILED, message);
+  }
+}
+
+function setVersionStatus_(versionId, status, note) {
+  update_(SHEET.VERSIONS, versionId, { 狀態: status, 說明: note || '' });
+  update_(SHEET.ASSIGNMENTS, find_(SHEET.VERSIONS, versionId)['分派ID'], { 狀態: status });
+}
+
+// ---------- 各步驟：回傳一個在鎖內執行的寫入函式 ----------
+function textbookStep_(textbookId) {
+  const t = find_(SHEET.TEXTBOOKS, textbookId);
+  const a = find_(SHEET.ASSIGNMENTS, t['分派ID']);
+  const units = unitsOf_(a['分派ID']);
+  const names = units.map(function (u) { return u.name; });
+  const file = DriveApp.getFileById(t['檔案ID']);
+  const pdf = t['類型'] === 'docx' ? docxToPdf_(file) : file.getBlob();
+  const out = callGemini_(textbookId, '整理教材', digestPrompt_(a, units), pdf, digestSchema_());
+  return function () {
+    deleteWhere_(SHEET.DIGESTS, '教材ID', textbookId);
+    append_(SHEET.DIGESTS, out.units.map(function (u) {
+      return {
+        教材ID: textbookId, 分派ID: a['分派ID'], 單元名稱: u.unit, 在範圍內: names.indexOf(u.unit) >= 0 ? '是' : '否',
+        學習重點: u.points.join('；'), 關鍵字詞: u.keywords.join('、'), 頁碼: u.pages,
+      };
+    }));
+    const hit = out.units.filter(function (u) { return names.indexOf(u.unit) >= 0; }).length;
+    update_(SHEET.TEXTBOOKS, textbookId, { 狀態: '完成', 說明: '整理出 ' + out.units.length + ' 個單元，其中 ' + hit + ' 個在評量範圍內' });
+  };
+}
+
+function examStep_(versionId, step) {
+  const v = find_(SHEET.VERSIONS, versionId);
+  const a = find_(SHEET.ASSIGNMENTS, v['分派ID']);
+  const units = unitsOf_(a['分派ID']);
+  const levels = SUBJECTS[a['科目']];
+  const threshold = settingNumber_('配分差距門檻');
+
+  if (step === '準備檔案') {
+    if (v['類型'] !== 'docx') return function () { update_(SHEET.VERSIONS, versionId, { PDF檔案ID: v['檔案ID'] }); };
+    const file = DriveApp.getFileById(v['檔案ID']);
+    const xml = docxPart_(file.getBlob(), 'word/document.xml');
+    const stats = docxStats_(xml, docxPart_(file.getBlob(), 'word/styles.xml'));
+    const pdf = saveFile_('考卷', safeName_(v['檔名'].replace(/\.docx$/i, '')) + '（系統轉檔）.pdf', docxToPdf_(file));
+    return function () { update_(SHEET.VERSIONS, versionId, { PDF檔案ID: pdf.getId(), docx統計: JSON.stringify(stats) }); };
+  }
+
+  const stats = v['docx統計'] ? JSON.parse(v['docx統計']) : null;
+  const pdfBlob = function () { return DriveApp.getFileById(v['PDF檔案ID']).getBlob(); };
+  const examText = function () {
+    return v['類型'] === 'docx' ? docxText_(docxPart_(DriveApp.getFileById(v['檔案ID']).getBlob(), 'word/document.xml')) : '';
+  };
+
+  if (step === '拆題與範圍') {
+    const digests = where_(SHEET.DIGESTS, '分派ID', a['分派ID']);
+    const out = callGemini_(versionId, step, extractPrompt_(a, units, levels, digests), pdfBlob(), extractSchema_(units, levels));
+    const qs = normalizeQuestions_(out.questions, units, levels);
+    if (!qs.length) throw new Error('AI 沒有讀到任何題目，請確認檔案內容');
+    const bp = blueprint_(units, qs, levels, threshold);
+    const found = computedFindings_(bp, qs, threshold).concat(docxFindings_(stats, settingNumber_('最小字級')));
+    if (!digests.length) found.push(finding_('範圍', '參考', '這個科目還沒有整理好的教材，無法比對評量範圍', { suggestion: '上傳教材後請重新檢查' }));
+    return function () {
+      clearResults_(versionId);
+      append_(SHEET.QUESTIONS, qs.map(function (q) {
+        return {
+          版本ID: versionId, 大題: q.section, 題號: q.no, 題型: q.type, 題目摘要: q.text, 配分: q.points, 單元: q.unit,
+          認知層次: q.level, 範圍判定: q.scope, 教材依據: q.evidence, 理由: q.reason, 刻意出錯題: q.intentionalError ? '是' : '',
+        };
+      }));
+      appendFindings_(versionId, found);
+      const allMarked = qs.every(function (q) { return q.points > 0; });
+      const c = CHECKLIST.filter(function (x) { return x.by === 'auto'; })[0];
+      append_(SHEET.CHECKLIST, {
+        版本ID: versionId, 項次: c.id, 項目: c.text, 檢查方式: '系統計算', 說明: '各題配分加總 ' + bp.total.actual + ' 分',
+        結果: allMarked ? (Math.abs(bp.total.actual - 100) <= 0.05 ? '完全做到' : '沒有做到') : '無法判斷',
+      });
+      appendSelfCheck_(versionId, v['自我檢核']);
+    };
+  }
+
+  if (step === '錯字與語句') {
+    const intentional = where_(SHEET.QUESTIONS, '版本ID', versionId)
+      .filter(function (q) { return q['刻意出錯題'] === '是'; }).map(function (q) { return q['題號']; });
+    const out = callGemini_(versionId, step, languagePrompt_(a, intentional), pdfBlob(), languageSchema_());
+    const found = verifyQuotes_(out.findings, examText());
+    return function () { appendFindings_(versionId, found); };
+  }
+
+  if (step === '排版與檢核') {
+    const session = find_(SHEET.SESSIONS, a['場次ID']);
+    const bp = blueprint_(units, questionsOf_(versionId), levels, threshold);
+    const out = callGemini_(versionId, step, layoutPrompt_(a, session, bp, stats), pdfBlob(), layoutSchema_());
+    return function () {
+      append_(SHEET.CHECKLIST, CHECKLIST.filter(function (c) { return c.by === 'ai'; }).map(function (c) {
+        const r = out.checklist.filter(function (x) { return x.id === c.id; })[0];
+        return { 版本ID: versionId, 項次: c.id, 項目: c.text, 結果: r ? r.result : '無法判斷', 說明: r ? r.note : 'AI 沒有回答這一項', 檢查方式: 'AI 初判' };
+      }));
+      appendFindings_(versionId, out.findings);
+    };
+  }
+
+  if (step === '完成') {
+    return function () {
+      setVersionStatus_(versionId, STATUS.REVIEW, '');
+      notifyAdmin_(a);
+    };
+  }
+  throw fatal_('未知的步驟 ' + step);
+}
+
+function clearResults_(versionId) {
+  [SHEET.QUESTIONS, SHEET.FINDINGS, SHEET.CHECKLIST].forEach(function (s) { deleteWhere_(s, '版本ID', versionId); });
+}
+
+function appendFindings_(versionId, list) {
+  append_(SHEET.FINDINGS, list.map(function (f) {
+    return {
+      建議ID: newId_('F'), 版本ID: versionId, 題號: f.no, 類別: f.category, 重要性: f.severity, 原文: f.original,
+      問題說明: f.problem, 建議改法: f.suggestion, 教材依據: f.evidence || '', 把握程度: f.confidence, 檢查者確認: '待確認',
+    };
+  }));
+}
+
+function appendSelfCheck_(versionId, json) {
+  const self = json ? JSON.parse(json) : {};
+  append_(SHEET.CHECKLIST, CHECKLIST.filter(function (c) { return c.by === 'self'; }).map(function (c) {
+    return { 版本ID: versionId, 項次: c.id, 項目: c.text, 結果: self[c.id] || '無法判斷', 說明: c.id === 19 ? (self.note || '') : '', 檢查方式: '教師自評' };
+  }));
+}
+
+function unitsOf_(assignmentId) {
+  return where_(SHEET.UNITS, '分派ID', assignmentId)
+    .sort(function (a, b) { return Number(a['順序']) - Number(b['順序']); })
+    .map(function (u) { return { name: u['單元名稱'], periods: Number(u['授課節數']) || 0 }; });
+}
+
+function questionsOf_(versionId) {
+  return where_(SHEET.QUESTIONS, '版本ID', versionId).map(function (q) {
+    return {
+      section: q['大題'], no: q['題號'], type: q['題型'], text: q['題目摘要'], points: Number(q['配分']) || 0, unit: q['單元'],
+      level: q['認知層次'], scope: q['範圍判定'], evidence: q['教材依據'], reason: q['理由'], intentionalError: q['刻意出錯題'] === '是',
+    };
+  });
+}
+
+/** 通知信不含題目內容。寄信失敗不影響檢查結果。 */
+function notifyAdmin_(a) {
+  try {
+    MailApp.sendEmail(ownerEmail_(), '考卷檢查完成：' + a['年級'] + '年級' + a['科目'],
+      a['年級'] + '年級' + a['科目'] + '的考卷已檢查完成，請到「定期評量試卷檢查系統」網頁確認建議。');
+  } catch (e) {
+    console.warn('通知信寄送失敗：' + e.message);
+  }
+}

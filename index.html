@@ -1,0 +1,330 @@
+<!DOCTYPE html>
+<html lang="zh-Hant">
+<head>
+  <base target="_top">
+  <meta charset="utf-8">
+  <script src="https://cdn.jsdelivr.net/npm/vue@3.4.38/dist/vue.global.prod.js"></script>
+  <style>
+    :root { --c-main:#1d6fb8; --c-ok:#2e7d32; --c-warn:#b26a00; --c-err:#c62828; --c-bg:#f5f7fa; --c-line:#dde3ea; }
+    * { box-sizing:border-box; }
+    body { margin:0; font-family:"Noto Sans TC","Microsoft JhengHei",sans-serif; background:var(--c-bg); color:#222; line-height:1.55; }
+    .wrap { max-width:1040px; margin:0 auto; padding:16px; }
+    h1 { font-size:1.3rem; margin:4px 0; }
+    h2 { font-size:1.1rem; margin:0 0 10px; }
+    .who, .hint { font-size:.88rem; color:#5b6570; }
+    .card { background:#fff; border:1px solid var(--c-line); border-radius:10px; padding:16px; margin:12px 0; }
+    .row { display:flex; flex-wrap:wrap; gap:10px; align-items:flex-end; }
+    .row .push { margin-left:auto; }
+    label.f { display:flex; flex-direction:column; gap:4px; font-size:.88rem; color:#444; }
+    input, select, textarea { font:inherit; padding:7px 9px; border:1px solid #b8c0c8; border-radius:6px; background:#fff; color:#222; max-width:100%; }
+    textarea { width:100%; min-height:110px; }
+    button { font:inherit; font-size:.95rem; padding:7px 14px; border-radius:6px; border:1px solid var(--c-main); background:#fff; color:var(--c-main); cursor:pointer; }
+    button.primary { background:var(--c-main); color:#fff; }
+    button.small { padding:3px 9px; font-size:.85rem; margin:2px 4px 2px 0; }
+    button.on { background:var(--c-main); color:#fff; }
+    button:disabled { opacity:.5; cursor:not-allowed; }
+    .msg { padding:10px 12px; border-radius:6px; margin:12px 0; }
+    .msg.ok { background:#e8f5e9; color:var(--c-ok); }
+    .msg.err { background:#ffebee; color:var(--c-err); }
+    .tag { display:inline-block; font-size:.82rem; border-radius:4px; padding:1px 7px; background:#e7ebef; color:#38424c; white-space:nowrap; }
+    .tag.warn { background:#fff1dc; color:#8a5200; } .tag.err { background:#fde4e4; color:#a91d1d; }
+    .tag.ok { background:#e2f3e4; color:#22662a; } .tag.info { background:#e2eefa; color:#155a98; }
+    .scroll { overflow-x:auto; }
+    table { width:100%; border-collapse:collapse; font-size:.92rem; }
+    th, td { padding:7px 8px; border-bottom:1px solid var(--c-line); text-align:left; vertical-align:top; }
+    th { white-space:nowrap; color:#4a545e; font-weight:600; }
+    td.n, th.n { text-align:right; font-variant-numeric:tabular-nums; }
+    .self { border:0; padding:0; margin:10px 0; } .self legend { padding:0; font-size:.93rem; }
+    .self label { margin-right:14px; font-size:.92rem; }
+    .tabs { display:flex; gap:6px; flex-wrap:wrap; margin-bottom:12px; }
+    .orig { background:#f4f6f8; border-radius:4px; padding:2px 6px; }
+    ul.plain { list-style:none; padding:0; margin:6px 0; } ul.plain li { padding:3px 0; }
+    [v-cloak] { display:none; }
+  </style>
+</head>
+<body>
+<div id="app" class="wrap" v-cloak>
+  <h1>定期評量試卷檢查系統</h1>
+  <div class="who" v-if="boot">登入帳號：{{ boot.email }}<span v-if="boot.admin">（檢查者）</span></div>
+  <div v-if="msg" :class="['msg', msg.type]" role="status">{{ msg.text }}</div>
+  <div v-if="!boot && !msg" class="card">載入中…</div>
+
+  <div class="tabs" v-if="boot && boot.admin && boot.mine.length" style="margin-top:12px">
+    <button :class="{ on: view !== 'teacher' }" @click="view = 'admin'">檢查者管理</button>
+    <button :class="{ on: view === 'teacher' }" @click="view = 'teacher'">我的考卷</button>
+  </div>
+
+  <!-- 出題教師 -->
+  <template v-if="boot && view === 'teacher'">
+    <div class="card" v-if="!boot.mine.length">目前沒有分派給你的命題工作。若有疑問，請洽教務處。</div>
+    <div class="card" v-for="a in boot.mine" :key="a.id">
+      <div class="row">
+        <h2>{{ a.grade }}年級{{ a.subject }}</h2>
+        <span :class="['tag', statusClass(a.status)]" style="margin-bottom:12px">{{ a.status }}</span>
+        <span class="hint push">{{ a.sessionName }}<span v-if="a.due">，請於 {{ a.due }} 前上傳</span></span>
+      </div>
+      <div class="hint">評量範圍：{{ a.units.map(u => u.name).join('、') || '尚未設定' }}</div>
+      <ul class="plain" v-if="a.versions.length">
+        <li v-for="v in a.versions" :key="v.id">
+          第 {{ v.no }} 版　{{ v.name }}　<span class="hint">{{ v.at }}　{{ v.status }}</span>
+          <button class="small" @click="download(v)" :disabled="busy">下載</button>
+        </li>
+      </ul>
+      <button v-if="a.canUpload && uploadFor !== a.id" class="primary" @click="uploadFor = a.id" :disabled="busy">{{ a.versions.length ? '上傳修正版' : '上傳考卷' }}</button>
+      <form v-if="uploadFor === a.id" @submit.prevent="uploadExam($event)">
+        <input type="hidden" name="assignmentId" :value="a.id">
+        <label class="f">考卷檔案（PDF 或 docx，20 MB 以內）<input type="file" name="file" accept=".pdf,.docx" required></label>
+        <div class="hint">建議上傳由 Word 另存的 PDF，版面檢查最準確。</div>
+        <fieldset class="self" v-for="c in boot.selfItems" :key="c.id">
+          <legend>{{ c.text }}</legend>
+          <label v-for="r in boot.ratings" :key="r"><input type="radio" :name="'self' + c.id" :value="r" required> {{ r }}</label>
+        </fieldset>
+        <label class="f">若有引用坊間試題，請寫出題號與比例（選填）<input type="text" name="selfNote" maxlength="500"></label>
+        <div class="row" style="margin-top:12px">
+          <button class="primary" type="submit" :disabled="busy">{{ busy ? '上傳中…' : '送出' }}</button>
+          <button type="button" @click="uploadFor = ''" :disabled="busy">取消</button>
+        </div>
+      </form>
+    </div>
+  </template>
+
+  <!-- 檢查者 -->
+  <template v-if="boot && boot.admin && view === 'admin'">
+    <div class="card row">
+      <label class="f" v-if="boot.sessions.length">評量
+        <select v-model="sessionId" @change="loadSession" :disabled="busy"><option v-for="s in boot.sessions" :key="s.id" :value="s.id">{{ s.name }}{{ s.open ? '' : '（已關閉）' }}</option></select>
+      </label>
+      <button v-if="session" @click="toggleSession" :disabled="busy">{{ session.open ? '關閉上傳' : '重新開放' }}</button>
+      <label class="f">新增評量<input v-model.trim="newSession" placeholder="115學年度上學期第二次定期評量" size="28"></label>
+      <button @click="createSession" :disabled="busy || !newSession">新增</button>
+      <span class="hint push" v-if="session">本月 AI 估計費用 US${{ session.monthCost }} / {{ session.costCap }}</span>
+    </div>
+
+    <div class="card" v-if="session">
+      <div class="row" style="margin-bottom:8px">
+        <h2>命題分派</h2>
+        <span class="push"></span>
+        <button @click="loadSession" :disabled="busy">重新整理</button>
+        <button class="primary" @click="editAssignment(null)" :disabled="busy">新增分派</button>
+      </div>
+
+      <form v-if="form" class="card" @submit.prevent="saveAssignment">
+        <div class="row">
+          <label class="f">年級<select v-model="form.grade" required><option v-for="g in boot.grades" :key="g">{{ g }}</option></select></label>
+          <label class="f">科目<select v-model="form.subject" required><option v-for="s in boot.subjects" :key="s">{{ s }}</option></select></label>
+          <label class="f">命題教師帳號<input v-model.trim="form.teacher" required placeholder="學校帳號"></label>
+          <label class="f">教師姓名<input v-model.trim="form.teacherName" size="10"></label>
+          <label class="f">截止日<input type="date" v-model="form.due"></label>
+        </div>
+        <label class="f" style="margin-top:10px">評量範圍，每行一個單元：單元名稱,授課節數
+          <textarea v-model="form.units" required placeholder="第一課 美麗島,5&#10;第二課 請到我的家鄉來,5"></textarea></label>
+        <div class="row" style="margin-top:10px">
+          <button class="primary" type="submit" :disabled="busy">儲存</button>
+          <button type="button" @click="form = null" :disabled="busy">取消</button>
+        </div>
+      </form>
+
+      <div v-if="!session.assignments.length && !form" class="hint">還沒有分派。按「新增分派」設定年級、科目、命題教師與範圍。</div>
+      <div class="scroll" v-if="session.assignments.length">
+        <table>
+          <thead><tr><th>年級科目</th><th>命題教師</th><th>教材</th><th>考卷</th><th>狀態</th><th></th></tr></thead>
+          <tbody>
+            <tr v-for="a in session.assignments" :key="a.id">
+              <td>{{ a.grade }}年級{{ a.subject }}<div class="hint">{{ a.units.length }} 個單元<span v-if="a.due"><br>截止 {{ a.due }}</span></div></td>
+              <td>{{ a.teacherName || a.teacher }}<div class="hint" v-if="a.teacherName">{{ a.teacher }}</div></td>
+              <td>
+                <div v-for="t in a.textbooks" :key="t.id">{{ t.name }} <span :class="['tag', t.status === '完成' ? 'ok' : t.status === '失敗' ? 'err' : 'info']">{{ t.status }}</span>
+                  <div class="hint" v-if="t.note">{{ t.note }}</div>
+                  <button class="small" v-if="t.status === '失敗'" @click="rerun('教材', t.id)" :disabled="busy">重試</button>
+                  <button class="small" @click="removeTextbook(t)" :disabled="busy">{{ confirmDelete === t.id ? '確定刪除？' : '刪除' }}</button>
+                </div>
+                <form v-if="bookFor === a.id" @submit.prevent="uploadTextbook($event)">
+                  <input type="hidden" name="assignmentId" :value="a.id">
+                  <input type="file" name="file" accept=".pdf,.docx" required aria-label="教材檔案">
+                  <div class="hint">35 MB 以內，較大的電子書請依單元分檔</div>
+                  <button class="small primary" type="submit" :disabled="busy">{{ busy ? '上傳中…' : '上傳' }}</button>
+                  <button class="small" type="button" @click="bookFor = ''" :disabled="busy">取消</button>
+                </form>
+                <button v-else class="small" @click="bookFor = a.id" :disabled="busy">上傳教材</button>
+              </td>
+              <td><template v-if="a.versions.length">第 {{ a.versions[0].no }} 版<div class="hint">{{ a.versions[0].at }}</div>
+                <button class="small" @click="download(a.versions[0])" :disabled="busy">下載</button></template><span v-else class="hint">尚未上傳</span></td>
+              <td><span :class="['tag', statusClass(a.status)]">{{ a.status }}</span><div class="hint" v-if="a.step">{{ a.step }}</div>
+                <div class="hint" v-if="a.versions[0] && a.versions[0].note">{{ a.versions[0].note }}</div></td>
+              <td><button class="small" @click="editAssignment(a)" :disabled="busy">編輯</button>
+                <template v-if="a.versions.length">
+                  <button class="small primary" @click="openResult(a.versions[0].id)" :disabled="busy || a.status === '檢查中'">看結果</button>
+                  <button class="small" @click="rerun('考卷', a.versions[0].id)" :disabled="busy">重新檢查</button>
+                </template></td>
+            </tr>
+          </tbody>
+        </table>
+      </div>
+    </div>
+  </template>
+
+  <!-- 檢查結果 -->
+  <template v-if="view === 'result' && result">
+    <div class="card">
+      <div class="row"><h2>{{ result.grade }}年級{{ result.subject }}　第 {{ result.no }} 版</h2><button class="push" @click="view = 'admin'">返回</button></div>
+      <div class="hint">以下由 AI 與系統產生，可能有誤判，請對照原考卷確認。出題教師目前看不到這些內容。</div>
+      <div class="tabs" style="margin-top:12px">
+        <button v-for="t in resultTabs" :key="t.id" :class="{ on: tab === t.id }" @click="tab = t.id">{{ t.name }}</button>
+      </div>
+
+      <div v-if="tab === 'findings'" class="scroll">
+        <div v-if="!result.findings.length">沒有找到需要修改的地方。</div>
+        <table v-else>
+          <thead><tr><th>重要性</th><th>題號</th><th>類別</th><th>問題與建議</th><th>把握</th></tr></thead>
+          <tbody><tr v-for="f in result.findings" :key="f.id">
+            <td><span :class="['tag', f.severity === '必改' ? 'err' : f.severity === '建議' ? 'warn' : '']">{{ f.severity }}</span></td>
+            <td>{{ f.no || '—' }}</td><td>{{ f.category }}</td>
+            <td><div v-if="f.original">原文：<span class="orig">{{ f.original }}</span></div><div>{{ f.problem }}</div>
+              <div v-if="f.suggestion"><b>建議：</b>{{ f.suggestion }}</div><div class="hint" v-if="f.evidence">{{ f.evidence }}</div></td>
+            <td>{{ f.confidence }}</td>
+          </tr></tbody>
+        </table>
+      </div>
+
+      <div v-if="tab === 'blueprint'" class="scroll">
+        <table>
+          <thead><tr><th>單元</th><th class="n">節數</th><th class="n">理想</th><th class="n">實際</th><th class="n">差距</th><th class="n" v-for="l in result.blueprint.levels" :key="l">{{ l }}</th></tr></thead>
+          <tbody><tr v-for="r in result.blueprint.rows.concat([result.blueprint.total])" :key="r.unit">
+            <td>{{ r.unit }}</td><td class="n">{{ r.periods || '—' }}</td><td class="n">{{ r.ideal === null ? '—' : r.ideal }}</td><td class="n">{{ r.actual }}</td>
+            <td class="n"><span v-if="r.diff !== null" :class="{ tag: r.warn, warn: r.warn }">{{ r.diff > 0 ? '+' : '' }}{{ r.diff }}</span><span v-else>—</span></td>
+            <td class="n" v-for="l in result.blueprint.levels" :key="l">{{ r.levels[l].points }}<span class="hint">（{{ r.levels[l].count }} 題）</span></td>
+          </tr></tbody>
+        </table>
+      </div>
+
+      <div v-if="tab === 'questions'" class="scroll">
+        <table>
+          <thead><tr><th>題號</th><th>題型</th><th>題目</th><th class="n">配分</th><th>單元</th><th>層次</th><th>範圍</th><th>依據與理由</th></tr></thead>
+          <tbody><tr v-for="(q, i) in result.questions" :key="i">
+            <td>{{ q.no }}</td><td>{{ q.type }}</td><td>{{ q.text }} <span class="tag" v-if="q.intentionalError">刻意出錯</span></td><td class="n">{{ q.points || '—' }}</td>
+            <td>{{ q.unit }}</td><td>{{ q.level }}</td>
+            <td><span :class="['tag', q.scope === '範圍內' ? 'ok' : q.scope === '疑似未教' ? 'err' : 'warn']">{{ q.scope }}</span></td>
+            <td>{{ q.evidence }}<div class="hint">{{ q.reason }}</div></td>
+          </tr></tbody>
+        </table>
+      </div>
+
+      <div v-if="tab === 'checklist'" class="scroll">
+        <table>
+          <thead><tr><th class="n">項次</th><th>項目</th><th>結果</th><th>說明</th><th>檢查方式</th></tr></thead>
+          <tbody><tr v-for="c in result.checklist" :key="c.id">
+            <td class="n">{{ c.id }}</td><td>{{ c.text }}</td>
+            <td><span :class="['tag', c.result === '完全做到' ? 'ok' : c.result === '沒有做到' ? 'err' : 'warn']">{{ c.result }}</span></td>
+            <td>{{ c.note }}</td><td>{{ c.by }}</td>
+          </tr></tbody>
+        </table>
+      </div>
+    </div>
+  </template>
+</div>
+
+<script>
+const call = (fn, ...args) => new Promise((resolve, reject) => {
+  google.script.run.withSuccessHandler(resolve).withFailureHandler(reject)[fn](...args);
+});
+
+Vue.createApp({
+  data: () => ({
+    boot: null, msg: null, busy: false, view: 'teacher', uploadFor: '',
+    sessionId: '', session: null, newSession: '', form: null, bookFor: '', confirmDelete: '',
+    result: null, tab: 'findings',
+  }),
+  computed: {
+    resultTabs() {
+      const r = this.result;
+      return [
+        { id: 'findings', name: `修改建議（${r.findings.length}）` }, { id: 'blueprint', name: '雙向細目表' },
+        { id: 'questions', name: `逐題分析（${r.questions.length}）` }, { id: 'checklist', name: '檢核表' },
+      ];
+    },
+  },
+  async mounted() {
+    await this.run(async () => {
+      await this.reloadBoot();
+      if (!this.boot.admin) return;
+      this.view = 'admin';
+      if (this.boot.sessions.length) { this.sessionId = this.boot.sessions[0].id; await this.fetchSession(); }
+    });
+  },
+  methods: {
+    async run(fn, okText) {
+      this.busy = true; this.msg = null;
+      try { await fn(); if (okText) this.msg = { type: 'ok', text: okText }; return true; }
+      catch (e) { this.msg = { type: 'err', text: String(e.message || e).replace(/^Error:\s*/, '') }; return false; }
+      finally { this.busy = false; }
+    },
+    async reloadBoot() { this.boot = await call('apiBoot'); },
+    async fetchSession() { this.session = await call('apiSession', this.sessionId); },
+    loadSession() { this.form = null; return this.run(() => this.fetchSession()); },
+    statusClass(s) { return { 待上傳: '', 檢查中: 'info', 待檢查者確認: 'warn', 檢查失敗: 'err', 已定稿: 'ok' }[s] || ''; },
+    uploadExam(ev) {
+      const form = ev.target;
+      return this.run(async () => {
+        await call('apiUploadExam', form);
+        this.uploadFor = '';
+        await this.reloadBoot();
+        if (this.boot.admin && this.sessionId) await this.fetchSession();
+      }, '已收到考卷，系統會在背景檢查，可以關閉這個網頁。');
+    },
+    download(v) {
+      return this.run(async () => {
+        const f = await call('apiDownloadExam', v.id);
+        const bytes = Uint8Array.from(atob(f.data), (c) => c.charCodeAt(0));
+        const url = URL.createObjectURL(new Blob([bytes], { type: f.mime }));
+        const a = document.createElement('a');
+        a.href = url; a.download = f.name; a.click();
+        setTimeout(() => URL.revokeObjectURL(url), 10000);
+      });
+    },
+    createSession() {
+      return this.run(async () => {
+        const id = await call('apiSaveSession', { name: this.newSession, open: true });
+        this.newSession = ''; this.sessionId = id;
+        await this.reloadBoot(); await this.fetchSession();
+      }, '已新增評量。');
+    },
+    toggleSession() {
+      return this.run(async () => {
+        await call('apiSaveSession', { id: this.session.id, name: this.session.name, open: !this.session.open });
+        await this.reloadBoot(); await this.fetchSession();
+      });
+    },
+    editAssignment(a) {
+      this.form = a ? {
+        id: a.id, grade: a.grade, subject: a.subject, teacher: a.teacher, teacherName: a.teacherName, due: a.due,
+        units: a.units.map((u) => (u.periods ? `${u.name},${u.periods}` : u.name)).join('\n'),
+      } : { id: '', grade: '', subject: '', teacher: '', teacherName: '', due: '', units: '' };
+    },
+    saveAssignment() {
+      return this.run(async () => {
+        await call('apiSaveAssignment', { ...this.form, sessionId: this.sessionId });
+        this.form = null;
+        await this.reloadBoot(); await this.fetchSession();
+      }, '已儲存分派。');
+    },
+    uploadTextbook(ev) {
+      const form = ev.target;
+      return this.run(async () => { await call('apiUploadTextbook', form); this.bookFor = ''; await this.fetchSession(); },
+        '已收到教材，系統會在背景整理重點。');
+    },
+    removeTextbook(t) {
+      if (this.confirmDelete !== t.id) { this.confirmDelete = t.id; return null; }
+      this.confirmDelete = '';
+      return this.run(async () => { await call('apiDeleteTextbook', t.id); await this.fetchSession(); }, '已刪除教材。');
+    },
+    rerun(kind, id) {
+      return this.run(async () => { await call('apiRerun', kind, id); await this.fetchSession(); }, '已排入重新檢查。');
+    },
+    openResult(id) {
+      return this.run(async () => { this.result = await call('apiResult', id); this.tab = 'findings'; this.view = 'result'; });
+    },
+  },
+}).mount('#app');
+</script>
+</body>
+</html>
