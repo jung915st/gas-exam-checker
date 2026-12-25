@@ -65,7 +65,7 @@ function checkUpload_(blob, maxBytes) {
   if (!size) throw new Error('檔案是空的，請重新選擇');
   if (size > maxBytes) throw new Error('檔案 ' + Math.ceil(size / MB) + ' MB，超過上限 ' + Math.floor(maxBytes / MB) + ' MB');
   const type = detectType_(blob);
-  if (!type) throw new Error('只接受 PDF 或 docx。舊版 .doc 請先在 Word 另存成 .docx');
+  if (!type) throw new Error('只接受 PDF 或 docx。舊版 .doc 請先在 Word 另存成 PDF');
   return type;
 }
 

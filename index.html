@@ -140,12 +140,16 @@
                 </div>
                 <form v-if="bookFor === a.id" @submit.prevent="uploadTextbook($event)">
                   <input type="hidden" name="assignmentId" :value="a.id">
-                  <input type="file" name="file" accept=".pdf,.docx" required aria-label="教材檔案">
-                  <div class="hint">35 MB 以內，較大的電子書請依單元分檔</div>
-                  <button class="small primary" type="submit" :disabled="busy">{{ busy ? '上傳中…' : '上傳' }}</button>
+                  <input type="file" name="file" accept=".pdf,.docx" required aria-label="教材檔案" @change="pickTextbook($event)">
+                  <div class="row" v-if="book.pages">
+                    <label class="f">從 PDF 第幾頁<input type="number" v-model.number="book.from" min="1" :max="book.pages" required></label>
+                    <label class="f">到第幾頁（共 {{ book.pages }} 頁）<input type="number" v-model.number="book.to" :min="book.from || 1" :max="book.pages" required></label>
+                  </div>
+                  <div class="hint">整本電子書可以直接選，再填評量範圍的頁次。系統會在你的電腦上先取出並縮小，處理時請不要關閉網頁。</div>
+                  <button class="small primary" type="submit" :disabled="busy">{{ busy ? (book.progress || '上傳中…') : '上傳' }}</button>
                   <button class="small" type="button" @click="bookFor = ''" :disabled="busy">取消</button>
                 </form>
-                <button v-else class="small" @click="bookFor = a.id" :disabled="busy">上傳教材</button>
+                <button v-else class="small" @click="openTextbook(a.id)" :disabled="busy">上傳教材</button>
               </td>
               <td><template v-if="a.versions.length">第 {{ a.versions[0].no }} 版<div class="hint">{{ a.versions[0].at }}</div>
                 <button class="small" @click="download(a.versions[0])" :disabled="busy">下載</button></template><span v-else class="hint">尚未上傳</span></td>
@@ -228,10 +232,56 @@ const call = (fn, ...args) => new Promise((resolve, reject) => {
   google.script.run.withSuccessHandler(resolve).withFailureHandler(reject)[fn](...args);
 });
 
+// ---------- 大型電子書：在瀏覽器取出需要的頁面，轉成較小的圖片 PDF ----------
+const TEXTBOOK_LIMIT = 34 * 1024 * 1024; // 略低於伺服器的 35 MB
+const PDFJS = 'https://cdn.jsdelivr.net/npm/pdfjs-dist@6.5.438/';
+const PDFLIB = 'https://cdn.jsdelivr.net/npm/pdf-lib@1.17.1/dist/pdf-lib.esm.min.js';
+
+async function openPdf(file) {
+  const pdfjs = await import(PDFJS + 'legacy/build/pdf.min.mjs');
+  pdfjs.GlobalWorkerOptions.workerSrc = PDFJS + 'legacy/build/pdf.worker.min.mjs';
+  return pdfjs.getDocument({
+    url: URL.createObjectURL(file), cMapUrl: PDFJS + 'cmaps/', standardFontDataUrl: PDFJS + 'standard_fonts/', wasmUrl: PDFJS + 'wasm/',
+  }).promise;
+}
+
+async function compactPdf(file, from, to, onProgress) {
+  if (!(from >= 1 && to >= from)) throw new Error('頁次範圍不正確');
+  const { PDFDocument } = await import(PDFLIB);
+  const src = await openPdf(file);
+  try {
+    // 先用足以看清注音的解析度；整份超過上限才降低
+    for (const [longSide, quality] of [[1800, 0.72], [1400, 0.65], [1100, 0.6]]) {
+      const out = await PDFDocument.create();
+      let size = 0;
+      for (let n = from; n <= to && size <= TEXTBOOK_LIMIT; n++) {
+        onProgress(`處理第 ${n} 頁（${n - from + 1} / ${to - from + 1}）…`);
+        const page = await src.getPage(n);
+        const base = page.getViewport({ scale: 1 });
+        const viewport = page.getViewport({ scale: longSide / Math.max(base.width, base.height) });
+        const canvas = document.createElement('canvas');
+        canvas.width = Math.round(viewport.width); canvas.height = Math.round(viewport.height);
+        await page.render({ canvas, viewport }).promise;
+        const jpg = await new Promise((res) => canvas.toBlob(res, 'image/jpeg', quality));
+        size += jpg.size;
+        const image = await out.embedJpg(await jpg.arrayBuffer());
+        out.addPage([base.width, base.height]).drawImage(image, { x: 0, y: 0, width: base.width, height: base.height });
+        page.cleanup(); canvas.width = canvas.height = 0;
+      }
+      if (size > TEXTBOOK_LIMIT) continue;
+      const bytes = await out.save();
+      if (bytes.length <= TEXTBOOK_LIMIT) {
+        return new File([bytes], file.name.replace(/\.pdf$/i, '') + `_p${from}-${to}.pdf`, { type: 'application/pdf' });
+      }
+    }
+  } finally { await src.loadingTask.destroy(); }
+  throw new Error('選取的頁面縮小後仍超過 34 MB，請分成兩次上傳');
+}
+
 Vue.createApp({
   data: () => ({
     boot: null, msg: null, busy: false, view: 'teacher', uploadFor: '',
-    sessionId: '', session: null, newSession: '', form: null, bookFor: '', confirmDelete: '',
+    sessionId: '', session: null, newSession: '', form: null, bookFor: '', confirmDelete: '', book: { pages: 0, from: 1, to: 1, progress: '' },
     result: null, tab: 'findings',
   }),
   computed: {
@@ -307,10 +357,35 @@ Vue.createApp({
         await this.reloadBoot(); await this.fetchSession();
       }, '已儲存分派。');
     },
+    openTextbook(id) { this.bookFor = id; this.book = { pages: 0, from: 1, to: 1, progress: '' }; },
+    pickTextbook(ev) {
+      const file = ev.target.files[0];
+      this.book = { pages: 0, from: 1, to: 1, progress: '' };
+      if (!file || !/\.pdf$/i.test(file.name)) return null;
+      return this.run(async () => {
+        const doc = await openPdf(file).catch(() => { throw new Error('讀不到這個 PDF 的頁數，可能已加密或損壞。35 MB 以內仍可直接上傳'); });
+        this.book.pages = doc.numPages; this.book.to = doc.numPages;
+        await doc.loadingTask.destroy();
+      });
+    },
     uploadTextbook(ev) {
       const form = ev.target;
-      return this.run(async () => { await call('apiUploadTextbook', form); this.bookFor = ''; await this.fetchSession(); },
-        '已收到教材，系統會在背景整理重點。');
+      const b = this.book;
+      return this.run(async () => {
+        const input = form.elements.file;
+        const file = input.files[0];
+        const whole = b.from === 1 && b.to === b.pages;
+        if (b.pages && (!whole || file.size > TEXTBOOK_LIMIT)) {
+          const small = await compactPdf(file, b.from, b.to, (t) => { b.progress = t; });
+          const dt = new DataTransfer();
+          dt.items.add(small);
+          input.files = dt.files;
+        }
+        b.progress = '上傳中…';
+        await call('apiUploadTextbook', form);
+        this.bookFor = '';
+        await this.fetchSession();
+      }, '已收到教材，系統會在背景整理重點。');
     },
     removeTextbook(t) {
       if (this.confirmDelete !== t.id) { this.confirmDelete = t.id; return null; }
