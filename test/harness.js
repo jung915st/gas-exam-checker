@@ -106,7 +106,7 @@ function makeEnv() {
         state.fetches.push({ url, opt, body });
         const r = state.ai(body, state.fetches.length);
         return {
-          getResponseCode: () => r.code || 200,
+          getResponseCode: () => r.code || 200, getHeaders: () => r.headers || {},
           getContentText: () => JSON.stringify(r.raw || {
             status: 'completed', steps: [{ type: 'thought' }, { type: 'model_output', content: [{ type: 'text', text: JSON.stringify(r.json) }] }],
             usage: { total_input_tokens: 10000, total_output_tokens: 2000, total_thought_tokens: 1000 },

@@ -74,6 +74,11 @@ function computedFindings_(bp, questions, threshold) {
       (q.scope === '疑似未教' ? '疑似用到評量範圍以外的單元：' : '在教材中找不到依據：') + (q.reason || ''),
       { no: q.no, original: q.text, evidence: q.evidence || '', suggestion: '請確認是否在本次評量範圍內', confidence: '中' }));
   });
+  const loose = questions.filter(function (q) { return q.unit === UNIT_NONE && q.scope === '無法判斷'; });
+  if (loose.length && loose.length < questions.length) {
+    out.push(finding_('範圍', '參考', '有 ' + loose.length + ' 題對不上評量範圍內的任何單元，可能是先前學過的內容，也可能超出範圍',
+      { no: loose.map(function (q) { return q.no; }).join('、'), suggestion: '請確認學生已經學過', confidence: '中' }));
+  }
   return out;
 }
 
@@ -100,12 +105,24 @@ function verifyQuotes_(findings, examText) {
 }
 
 /** AI 回傳的逐題資料：單元與層次不在清單內就改成未對應／空白 */
-function normalizeQuestions_(raw, units, levels) {
+/** 「（頁76）」「頁碼 115-130」「p.12」這類頁碼 */
+const PAGE_TEXT = /[（(]?\s*(?:頁碼?|第(?=\s*\d+\s*[-–~～]?\s*\d*\s*頁)|\bp{1,2}\.?)\s*\d+(?:\s*[-–~～、,]\s*\d+)*\s*頁?\s*[）)]?/gi;
+
+/**
+ * 整理 AI 拆出的題目。AI 只看過整個單元的頁碼，寫出的單頁頁碼不可靠，
+ * 所以去掉它寫的頁碼，改附教材重點裡的單元頁碼。
+ */
+function normalizeQuestions_(raw, units, levels, digests) {
   const names = units.map(function (u) { return u.name; });
+  const pages = {};
+  (digests || []).forEach(function (d) { pages[d['單元名稱']] = d['頁碼']; });
   return (raw || []).map(function (q) {
+    const unit = names.indexOf(q.unit) >= 0 ? q.unit : UNIT_NONE;
+    const evidence = String(q.evidence || '').replace(PAGE_TEXT, '').trim();
     return Object.assign({}, q, {
+      unit: unit, evidence: pages[unit] ? evidence + '（單元頁碼 ' + pages[unit] + '）' : evidence,
+      scope: unit === UNIT_NONE && q.scope === '範圍內' ? '無法判斷' : q.scope,
       no: String(q.no || ''), points: Number(q.points) > 0 ? Number(q.points) : 0,
-      unit: names.indexOf(q.unit) >= 0 ? q.unit : UNIT_NONE,
       level: levels.indexOf(q.level) >= 0 ? q.level : '',
     });
   });

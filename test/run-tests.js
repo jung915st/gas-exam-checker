@@ -176,13 +176,47 @@ test('busy errors keep retrying with the backup model in turn, then the exam is 
   const { versionId } = e.upload(T1, e.a1);
   e.api.runQueue();
   assert.strictEqual(e.state.fetches.length, 10);
-  assert.deepStrictEqual(e.state.fetches.slice(0, 3).map((f) => f.body.model), ['gemini-3.8-flash', 'gemini-3.6-flash', 'gemini-3.8-flash']);
+  assert.deepStrictEqual(e.state.fetches.slice(0, 3).map((f) => f.body.model), ['gemini-3.8-flash', 'gemini-3.8-flash', 'gemini-3.6-flash']);
+  assert.deepStrictEqual(e.state.fetches.slice(0, 5).map((f) => f.body.service_tier), [undefined, 'priority', undefined, 'priority', undefined]);
   assert.strictEqual(version(e, versionId)['狀態'], '檢查失敗');
   assert.match(version(e, versionId)['說明'], /503/);
   e.state.ai = goodAi();
   e.api.apiRerun('考卷', versionId); e.api.runQueue();
   assert.strictEqual(version(e, versionId)['狀態'], '待檢查者確認');
   assert.strictEqual(e.plain(e.api.apiResult(versionId)).questions.length, 2);
+});
+
+test('priority retries are priced higher unless Google downgraded them', () => {
+  const cost = (headers) => {
+    const e = setup();
+    const good = goodAi();
+    e.state.ai = (b, n) => (n === 1 ? { code: 503, raw: {} } : { ...good(b), headers });
+    e.upload(T1, e.a1); e.api.runQueue();
+    return e.api.rows_('用量紀錄')[0]['估計費用USD'];
+  };
+  assert.strictEqual(cost({ 'x-gemini-service-tier': 'priority' }), '0.0675');
+  assert.strictEqual(cost({ 'X-Gemini-Service-Tier': 'standard' }), '0.0375');
+});
+
+test('page numbers come from the textbook digest, not from the model', () => {
+  const e = makeEnv();
+  const fix = (evidence, over) => e.plain(e.api.normalizeQuestions_([Q('一-1', { evidence, ...over })], [{ name: '第一課' }], ['記憶'], [{ 單元名稱: '第一課', 頁碼: '76-83' }]))[0];
+  assert.strictEqual(fix('第一課 生字「烙」（頁76）').evidence, '第一課 生字「烙」（單元頁碼 76-83）');
+  assert.strictEqual(fix('單元9 分數 頁碼 115-130').evidence, '單元9 分數（單元頁碼 76-83）');
+  assert.strictEqual(fix('第一課 p3').evidence, '第一課（單元頁碼 76-83）');
+  assert.strictEqual(fix('第 12 頁 插圖').evidence, '插圖（單元頁碼 76-83）');
+  assert.strictEqual(fix('第10課 2頁內容').evidence, '第10課 2頁內容（單元頁碼 76-83）');
+  const loose = fix('基礎詞彙', { unit: '未對應' });
+  assert.strictEqual(loose.scope, '無法判斷');
+  assert.strictEqual(loose.evidence, '基礎詞彙');
+});
+
+test('questions without a unit are listed once for the checker', () => {
+  const e = setup();
+  e.state.ai = goodAi({ questions: [Q('一-1'), Q('一-2', { unit: '未對應' }), Q('一-3', { unit: '未對應', points: 0.0001 })] });
+  const { versionId } = e.upload(T1, e.a1); e.api.runQueue();
+  const r = e.plain(e.api.apiResult(versionId)).findings.filter((f) => f.category === '範圍' && /對不上/.test(f.problem));
+  assert.deepStrictEqual(r.map((f) => [f.no, f.severity]), [['一-2、一-3', '參考']]);
 });
 
 test('a busy AI is not called again until the waiting time is over', () => {

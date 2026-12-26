@@ -65,12 +65,12 @@ function extractPrompt_(a, units, levels, digests) {
     '附件是 ' + a['年級'] + '年級' + a['科目'] + '的定期評量考卷。請把每一個計分的小題拆開列出，不要遺漏，也不要重複。',
     '- section 是大題名稱，no 用「大題-小題」格式，例如「一-3」。text 摘錄題目原文，最多 60 字。',
     '- points 是該小題配分。大題只寫總分或每格配分時請換算；完全讀不到就填 0。',
-    '- unit 選最相關的一個單元，對不上任何單元才填「' + UNIT_NONE + '」。',
+    '- unit 選最相關的一個單元，對不上任何單元才填「' + UNIT_NONE + '」。題目指定的句型、詞語不在任何單元的教材重點裡，就算對不上。',
     math ? '- level：程序知識＝依固定步驟計算；概念理解＝說明或辨認概念；應用解題＝在情境中選擇方法解題。'
       : '- level：記憶＝回想學過的事實；了解＝解釋、分類、摘要；應用＝用在新情境；高層次＝分析、評鑑、創造。',
     '- scope：範圍內＝教材重點有依據；疑似未教＝需要用到評量範圍以外或之後才教的內容；教材無依據＝在教材重點中找不到；無法判斷＝資料不足。',
     '- 閱讀測驗的短文可以取自課外，只判斷題目考的能力，不能因為文章不在課本就判為教材無依據。先前年級或單元已學的基礎能力不算超出範圍。',
-    '- evidence 寫出依據的單元、重點與頁碼；reason 用一句話說明判定理由。',
+    '- evidence 寫出依據的單元與重點，不要寫頁碼（教材重點只有整個單元的頁碼，不知道確切在哪一頁）；reason 用一句話說明判定理由。',
     '- intentionalError：題目本來就要求學生找錯或改錯（改錯字、選出錯誤的用法等）時填 true。',
     '', '## 評量範圍', units.map(function (u) { return '- ' + u.name; }).join('\n'),
     '', '## 教材重點',
@@ -140,25 +140,30 @@ function busy_(message) {
   return e;
 }
 
-/** ai：{ model, thinking } */
+/** Gemini 優先服務的單價倍數。文件：https://ai.google.dev/gemini-api/docs/priority-inference */
+const PRIORITY_PRICE = 1.8;
+
+/** ai：{ model, thinking, priority } */
 function callGemini_(targetId, step, prompt, pdfBlob, schema, ai) {
   const key = PropertiesService.getScriptProperties().getProperty('GEMINI_API_KEY');
   if (!key) throw fatal_('尚未設定 Gemini API 金鑰，請用試算表選單設定');
   const cap = settingNumber_('每月費用上限USD');
   if (monthCost_() >= cap) throw fatal_('本月 AI 估計費用已達上限 US$' + cap + '，可在「設定」分頁調整');
+  const body = {
+    model: ai.model,
+    store: false, // 預設會在 Google 端保留 55 天；考卷是機密，不保留
+    input: [
+      { type: 'document', mime_type: MIME.PDF, data: Utilities.base64Encode(pdfBlob.getBytes()) },
+      { type: 'text', text: prompt },
+    ],
+    generation_config: { thinking_level: ai.thinking },
+    response_format: { type: 'text', mime_type: 'application/json', schema: schema },
+  };
+  if (ai.priority) body.service_tier = 'priority';
   const request = {
     method: 'post', contentType: 'application/json', muteHttpExceptions: true, timeoutSeconds: AI_TIMEOUT_SECONDS,
     headers: { 'x-goog-api-key': key },
-    payload: JSON.stringify({
-      model: ai.model,
-      store: false, // 預設會在 Google 端保留 55 天；考卷是機密，不保留
-      input: [
-        { type: 'document', mime_type: MIME.PDF, data: Utilities.base64Encode(pdfBlob.getBytes()) },
-        { type: 'text', text: prompt },
-      ],
-      generation_config: { thinking_level: ai.thinking },
-      response_format: { type: 'text', mime_type: 'application/json', schema: schema },
-    }),
+    payload: JSON.stringify(body),
   };
   let res;
   try {
@@ -172,12 +177,17 @@ function callGemini_(targetId, step, prompt, pdfBlob, schema, ai) {
   if (Array.isArray(json)) json = json[0] || {};
   if (code !== 200) {
     const msg = 'AI 服務回應 ' + code + '：' + String((json.error && json.error.message) || '').slice(0, 300);
-    throw (code === 429 || code >= 500) ? busy_(msg) : fatal_(msg);
+    // 帳號若不能用優先服務會回 4xx，下一次重試改回一般服務
+    throw (code === 429 || code >= 500 || ai.priority) ? busy_(msg) : fatal_(msg);
   }
   const u = json.usage || {};
   const input = Number(u.total_input_tokens) || 0;
   const output = (Number(u.total_output_tokens) || 0) + (Number(u.total_thought_tokens) || 0);
-  const cost = (input * settingNumber_('輸入單價USD') + output * settingNumber_('輸出單價USD')) / 1e6;
+  const headers = res.getHeaders();
+  const tier = Object.keys(headers).filter(function (k) { return k.toLowerCase() === 'x-gemini-service-tier'; })[0];
+  // 優先服務滿載時 Google 會自動降為一般服務並按一般單價計費；沒有標示時以較高的單價估計
+  const rate = ai.priority && !(tier && headers[tier] === 'standard') ? PRIORITY_PRICE : 1;
+  const cost = rate * (input * settingNumber_('輸入單價USD') + output * settingNumber_('輸出單價USD')) / 1e6;
   withLock_(function () {
     append_(SHEET.USAGE, { 時間: now_(), 對象ID: targetId, 步驟: step, 模型: ai.model, 輸入token: input, 輸出token: output, 估計費用USD: cost.toFixed(4) });
   });

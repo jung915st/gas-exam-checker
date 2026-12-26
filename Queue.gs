@@ -123,9 +123,11 @@ function runStep_(job) {
   const id = job['工作ID'];
   const steps = job['種類'] === '教材' ? TEXTBOOK_STEPS : EXAM_STEPS;
   const step = Number(job['步驟']);
-  // 重試時交替使用備援模型；整理教材頁數多但不需深入推理，用 low 才不會逾時
+  // 忙線重試時輪流換優先服務與備援模型；整理教材頁數多但不需深入推理，用 low 才不會逾時
+  const turn = Number(job['嘗試次數']) % 4;
   const ai = {
-    model: setting_(Number(job['嘗試次數']) % 2 ? '備援模型' : 'AI模型'),
+    model: setting_(turn < 2 ? 'AI模型' : '備援模型'),
+    priority: turn % 2 === 1 && setting_('忙線時用優先服務') === '是',
     thinking: job['種類'] === '教材' ? 'low' : setting_('思考程度'),
   };
   try {
@@ -210,7 +212,7 @@ function examStep_(versionId, step, ai) {
   if (step === '拆題與範圍') {
     const digests = where_(SHEET.DIGESTS, '分派ID', a['分派ID']);
     const out = callGemini_(versionId, step, extractPrompt_(a, units, levels, digests), pdfBlob(), extractSchema_(units, levels), ai);
-    const qs = normalizeQuestions_(out.questions, units, levels);
+    const qs = normalizeQuestions_(out.questions, units, levels, digests);
     if (!qs.length) throw new Error('AI 沒有讀到任何題目，請確認檔案內容');
     const bp = blueprint_(units, qs, levels, threshold);
     const found = computedFindings_(bp, qs, threshold).concat(docxFindings_(stats, settingNumber_('最小字級')));
