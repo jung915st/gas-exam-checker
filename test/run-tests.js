@@ -8,6 +8,7 @@ const SELF = { self18: '完全做到', self19: '完全做到', self20: '完全�
 const tests = [];
 const test = (name, fn) => tests.push([name, fn]);
 
+const PAGES = [{ full: '/9j/AAAA', parts: ['/9j/BBBB', '/9j/CCCC'], wide: true }];
 const Q = (no, over) => ({ section: '一', no, type: '選擇', text: '題目' + no, points: 50, unit: '第一課', level: '記憶', scope: '範圍內', evidence: '第一課 p3', reason: '有教', intentionalError: false, ...over });
 /** Answers each prompt by the shape of the requested schema */
 function goodAi(over = {}) {
@@ -16,6 +17,8 @@ function goodAi(over = {}) {
     if (props.units) return { json: { units: [{ unit: '第一課', inScope: true, points: ['甲'], keywords: ['乙'], pages: '1-5' }, { unit: '第九課', inScope: true, points: ['丙'], keywords: [], pages: '90' }] } };
     if (props.questions) return { json: { questions: over.questions || [Q('一-1'), Q('一-2', { unit: '第二課' })] } };
     if (props.checklist) return { json: { checklist: over.checklist || [{ id: 1, result: '完全做到', note: 'ok' }], findings: [] } };
+    if (props.answers) return { json: { answers: over.answers || [] } };
+    if (props.reviews) return { json: { reviews: over.reviews || Array.from({ length: 20 }, (_, i) => ({ id: i + 1, recheck: 'r', verdict: '成立', reason: 'ok' })) } };
     return { json: { findings: over.findings || [] } };
   };
 }
@@ -28,7 +31,12 @@ function setup() {
   e.assign = (o) => e.api.apiSaveAssignment({ sessionId: e.sid, grade: '四', subject: '國語', teacher: 'teacher1', units: '第一課,5\n第二課,5', ...o });
   e.a1 = e.assign();
   e.a2 = e.assign({ subject: '數學', teacher: T2 });
-  e.upload = (user, assignmentId, file = pdf()) => e.as(user, () => e.api.apiUploadExam({ assignmentId, file, ...SELF }));
+  e.uploadOnly = (user, assignmentId, file = pdf()) => e.as(user, () => e.api.apiUploadExam({ assignmentId, file, ...SELF }));
+  e.upload = (user, assignmentId, file) => {
+    const r = e.uploadOnly(user, assignmentId, file);
+    e.as(user, () => { e.api.apiExamPdf(r.versionId); e.api.apiAttachPages(r.versionId, PAGES); });
+    return r;
+  };
   return e;
 }
 const version = (e, id) => e.plain(e.api.find_('考卷版本', id));
@@ -52,13 +60,17 @@ test('a teacher cannot download, upload to, or probe another teacher\'s exam', (
   assert.strictEqual(msg(() => e.api.apiDownloadExam(versionId)), msg(() => e.api.apiDownloadExam('V-nope')));
   assert.strictEqual(msg(() => e.api.apiDownloadExam(versionId)), '找不到這份考卷');
   assert.throws(() => e.upload(T2, e.a1), /找不到這份考卷/);
+  assert.strictEqual(msg(() => e.api.apiExamPdf(versionId)), '找不到這份考卷');
+  assert.strictEqual(msg(() => e.api.apiAttachPages(versionId, PAGES)), '找不到這份考卷');
+  // the owner cannot swap the images either once checking has started
+  assert.throws(() => e.as(T1, () => e.api.apiAttachPages(versionId, PAGES)), /已經開始檢查/);
 });
 
 test('every browser-callable function refuses teachers unless it is on the teacher list', () => {
   const e = setup();
   const { versionId } = e.upload(T1, e.a1);
   e.state.web = true;
-  const teacherOk = ['doGet', 'apiBoot', 'apiUploadExam', 'apiDownloadExam'];
+  const teacherOk = ['doGet', 'apiBoot', 'apiUploadExam', 'apiDownloadExam', 'apiExamPdf', 'apiAttachPages'];
   const open = e.names.filter((n) => !n.endsWith('_') && !teacherOk.includes(n));
   assert.ok(open.length >= 10);
   const before = JSON.stringify(e.state.sheets);
@@ -159,7 +171,7 @@ test('a full check produces questions, blueprint, findings and a 20-item checkli
 test('Gemini requests are not stored and the key only travels in the header', () => {
   const e = setup();
   e.upload(T1, e.a1); e.api.runQueue();
-  assert.strictEqual(e.state.fetches.length, 3);
+  assert.strictEqual(e.state.fetches.length, 4);
   for (const f of e.state.fetches) {
     assert.strictEqual(f.body.store, false);
     assert.strictEqual(f.opt.headers['x-goog-api-key'], 'SECRET-KEY');
@@ -184,6 +196,50 @@ test('busy errors keep retrying with the backup model in turn, then the exam is 
   e.api.apiRerun('考卷', versionId); e.api.runQueue();
   assert.strictEqual(version(e, versionId)['狀態'], '待檢查者確認');
   assert.strictEqual(e.plain(e.api.apiResult(versionId)).questions.length, 2);
+});
+
+test('the AI sees page images, never the PDF with its hidden text layer', () => {
+  const e = setup();
+  e.upload(T1, e.a1); e.api.runQueue();
+  for (const f of e.state.fetches) {
+    const media = f.body.input.filter((x) => x.type !== 'text');
+    assert.deepStrictEqual(media.map((x) => [x.type, x.data, x.resolution]), [['image', '/9j/AAAA', 'high'], ['image', '/9j/BBBB', 'ultra_high'], ['image', '/9j/CCCC', 'ultra_high']]);
+    assert.match(f.body.input[4].text, /右半/);
+  }
+});
+
+test('checking starts only when the page images arrive, and the checker can supply them', () => {
+  const e = setup();
+  const { versionId } = e.uploadOnly(T1, e.a1);
+  e.api.runQueue();
+  assert.strictEqual(e.state.fetches.length, 0);
+  assert.throws(() => e.api.apiRerun('考卷', versionId), /頁面影像/);
+  for (const bad of [[], [{ full: 'x', parts: [] }], [{ full: '/9j/A<', parts: [] }], Array(13).fill(PAGES[0]), null]) {
+    assert.throws(() => e.api.apiAttachPages(versionId, bad), /頁/);
+  }
+  e.api.apiAttachPages(versionId, PAGES); e.api.runQueue();
+  assert.strictEqual(version(e, versionId)['狀態'], '待檢查者確認');
+  assert.strictEqual(e.state.files[version(e, versionId)['頁面影像ID']].sharing, 'PRIVATE');
+});
+
+test('solving finds broken questions, and the review drops wrong findings and corrects the checklist', () => {
+  const e = setup();
+  const ans = (no, issue) => ({ no, work: 'w', answer: 'a', issue, original: 'o' + no, problem: 'p' + no, suggestion: 's', confidence: '高' });
+  const all = Array.from({ length: 17 }, (_, i) => ({ id: i + 1, result: '完全做到', note: 'ok' }));
+  e.state.ai = goodAi({
+    answers: [ans('一-1', '前後矛盾'), ans('一-2', '無解'), ans('一-3', '沒有問題'), ans('一-4', '看不清楚'), ans('一-5', '前後矛盾')],
+    reviews: [{ id: 1, recheck: 'r', verdict: '成立', reason: 'x' }, { id: 2, recheck: 'r', verdict: '不成立', reason: '算錯' }],
+    checklist: all,
+  });
+  const { versionId } = e.upload(T1, e.a1); e.api.runQueue();
+  const r = e.plain(e.api.apiResult(versionId));
+  assert.deepStrictEqual(r.findings.filter((f) => f.category === '答案爭議').map((f) => [f.no, f.severity, f.confidence]), [['一-1', '必改', '高'], ['一-5', '建議', '低']]);
+  assert.deepStrictEqual(r.rejected.map((f) => [f.no, f.why]), [['一-2', '算錯']]);
+  const item = (id) => r.checklist.find((c) => c.id === id);
+  assert.strictEqual(item(10).result, '部分做到');
+  assert.match(item(10).note, /一-1、一-5/);
+  assert.strictEqual(item(7).result, '完全做到');
+  assert.strictEqual(r.checklist.length, 20);
 });
 
 test('priority retries are priced higher unless Google downgraded them', () => {
@@ -323,14 +379,14 @@ test('docx exams are converted, measured, and quotes are verified', () => {
   const v = version(e, versionId);
   assert.notStrictEqual(v['PDF檔案ID'], v['檔案ID']);
   assert.strictEqual(e.state.files[v['PDF檔案ID']].sharing, 'PRIVATE');
-  assert.strictEqual(Buffer.from(e.state.fetches[0].body.input[0].data, 'base64').slice(0, 4).toString(), '%PDF');
+  assert.strictEqual(Buffer.from(e.api.apiExamPdf(versionId), 'base64').slice(0, 4).toString(), '%PDF');
 });
 
 test('intentional-error questions are passed to the proofreading step', () => {
   const e = setup();
   e.state.ai = goodAi({ questions: [Q('一-1'), Q('三-2', { intentionalError: true })] });
   e.upload(T1, e.a1); e.api.runQueue();
-  assert.match(e.state.fetches[1].body.input[1].text, /故意出錯.*三-2/);
+  assert.match(e.state.fetches[1].body.input.pop().text, /故意出錯.*三-2/);
 });
 
 // ---------- 計算 ----------

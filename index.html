@@ -74,14 +74,14 @@
       <form v-if="uploadFor === a.id" @submit.prevent="uploadExam($event)">
         <input type="hidden" name="assignmentId" :value="a.id">
         <label class="f">考卷檔案（PDF 或 docx，20 MB 以內）<input type="file" name="file" accept=".pdf,.docx" required></label>
-        <div class="hint">建議上傳由 Word 另存的 PDF，版面檢查最準確。</div>
+        <div class="hint">建議上傳由 Word 另存的 PDF，版面檢查最準確。送出後請等到出現「已收到考卷」再關閉網頁。</div>
         <fieldset class="self" v-for="c in boot.selfItems" :key="c.id">
           <legend>{{ c.text }}</legend>
           <label v-for="r in boot.ratings" :key="r"><input type="radio" :name="'self' + c.id" :value="r" required> {{ r }}</label>
         </fieldset>
         <label class="f">若有引用坊間試題，請寫出題號與比例（選填）<input type="text" name="selfNote" maxlength="500"></label>
         <div class="row" style="margin-top:12px">
-          <button class="primary" type="submit" :disabled="busy">{{ busy ? '上傳中…' : '送出' }}</button>
+          <button class="primary" type="submit" :disabled="busy">{{ busy ? (examProgress || '上傳中…') : '送出' }}</button>
           <button type="button" @click="uploadFor = ''" :disabled="busy">取消</button>
         </div>
       </form>
@@ -158,7 +158,7 @@
               <td><button class="small" @click="editAssignment(a)" :disabled="busy">編輯</button>
                 <template v-if="a.versions.length">
                   <button class="small primary" @click="openResult(a.versions[0].id)" :disabled="busy || a.status === '檢查中'">看結果</button>
-                  <button class="small" @click="rerun('考卷', a.versions[0].id)" :disabled="busy">重新檢查</button>
+                  <button class="small" @click="recheck(a.versions[0])" :disabled="busy">{{ busy && recheckId === a.versions[0].id ? (examProgress || '處理中…') : '重新檢查' }}</button>
                 </template></td>
             </tr>
           </tbody>
@@ -188,6 +188,10 @@
             <td>{{ f.confidence }}</td>
           </tr></tbody>
         </table>
+        <details v-if="result.rejected.length" style="margin-top:12px">
+          <summary>AI 複核後排除的意見（{{ result.rejected.length }}）</summary>
+          <div v-for="f in result.rejected" :key="f.id" style="margin-top:8px">{{ f.no || '整份' }}：{{ f.problem }}<div class="hint">排除理由：{{ f.why }}</div></div>
+        </details>
       </div>
 
       <div v-if="tab === 'blueprint'" class="scroll">
@@ -278,11 +282,50 @@ async function compactPdf(file, from, to, onProgress) {
   throw new Error('選取的頁面縮小後仍超過 34 MB，請分成兩次上傳');
 }
 
+// ---------- 考卷：轉成影像再給 AI 看，避免 AI 讀到 PDF 裡看不見的白色解答 ----------
+const canvasJpeg = (canvas, quality) => canvas.toDataURL('image/jpeg', quality).split(',')[1];
+
+function cropJpeg(src, x, y, w, h, scale, quality) {
+  const c = document.createElement('canvas');
+  c.width = Math.round(w * scale); c.height = Math.round(h * scale);
+  const g = c.getContext('2d');
+  g.imageSmoothingQuality = 'high';
+  g.drawImage(src, x, y, w, h, 0, 0, c.width, c.height);
+  const out = canvasJpeg(c, quality);
+  c.width = c.height = 0;
+  return out;
+}
+
+/** 每頁產生整頁與兩張略為重疊的局部放大圖（沿長邊切） */
+async function examPages(pdf, onProgress) {
+  const doc = await openPdf(pdf);
+  try {
+    const pages = [];
+    for (let n = 1; n <= doc.numPages; n++) {
+      onProgress(`產生頁面影像 ${n} / ${doc.numPages}…`);
+      const page = await doc.getPage(n);
+      const base = page.getViewport({ scale: 1 });
+      const viewport = page.getViewport({ scale: 3200 / Math.max(base.width, base.height) });
+      const canvas = document.createElement('canvas');
+      const w = canvas.width = Math.round(viewport.width);
+      const h = canvas.height = Math.round(viewport.height);
+      await page.render({ canvas, viewport }).promise;
+      const wide = w > h;
+      const part = Math.round((wide ? w : h) * 0.54);
+      const cut = (at) => (wide ? cropJpeg(canvas, at, 0, part, h, 1, 0.85) : cropJpeg(canvas, 0, at, w, part, 1, 0.85));
+      const ends = [0, (wide ? w : h) - part];
+      pages.push({ full: cropJpeg(canvas, 0, 0, w, h, 0.625, 0.85), parts: ends.map(cut), wide });
+      page.cleanup(); canvas.width = canvas.height = 0;
+    }
+    return pages;
+  } finally { await doc.loadingTask.destroy(); }
+}
+
 Vue.createApp({
   data: () => ({
     boot: null, msg: null, busy: false, view: 'teacher', uploadFor: '',
     sessionId: '', session: null, newSession: '', form: null, bookFor: '', confirmDelete: '', book: { pages: 0, from: 1, to: 1, progress: '' },
-    result: null, tab: 'findings',
+    result: null, tab: 'findings', examProgress: '', recheckId: '',
   }),
   computed: {
     resultTabs() {
@@ -315,11 +358,30 @@ Vue.createApp({
     uploadExam(ev) {
       const form = ev.target;
       return this.run(async () => {
-        await call('apiUploadExam', form);
+        const { versionId } = await call('apiUploadExam', form);
         this.uploadFor = '';
+        try { await this.startCheck(versionId); }
+        catch (e) { throw new Error('考卷已收到，不用重新上傳；但這個瀏覽器無法產生頁面影像，檢查者會處理。（' + (e.message || e) + '）'); }
         await this.reloadBoot();
         if (this.boot.admin && this.sessionId) await this.fetchSession();
       }, '已收到考卷，系統會在背景檢查，可以關閉這個網頁。');
+    },
+    async startCheck(versionId) {
+      try {
+        this.examProgress = '準備考卷…';
+        const bytes = Uint8Array.from(atob(await call('apiExamPdf', versionId)), (c) => c.charCodeAt(0));
+        const pages = await examPages(new Blob([bytes], { type: 'application/pdf' }), (t) => { this.examProgress = t; });
+        this.examProgress = '送出檢查…';
+        await call('apiAttachPages', versionId, pages);
+      } finally { this.examProgress = ''; }
+    },
+    recheck(v) {
+      this.recheckId = v.id;
+      return this.run(async () => {
+        if (v.hasPages) await call('apiRerun', '考卷', v.id);
+        else await this.startCheck(v.id);
+        await this.fetchSession();
+      }, '已排入重新檢查。');
     },
     download(v) {
       return this.run(async () => {

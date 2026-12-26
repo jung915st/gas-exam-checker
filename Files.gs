@@ -136,3 +136,21 @@ function docxStats_(xml, stylesXml) {
     fonts: Object.keys(fonts).sort(function (a, b) { return fonts[b] - fonts[a]; }).slice(0, 5),
   };
 }
+
+/** 考卷頁面影像存成一個 JSON 檔：[{ full, parts, wide }]，每張都是 base64 的 JPEG */
+function savePages_(pages, name) {
+  const jpeg = function (d) { return typeof d === 'string' && /^\/9j\/[A-Za-z0-9+/]+=*$/.test(d); };
+  const ok = Array.isArray(pages) && pages.length > 0 && pages.every(function (p) {
+    return p && jpeg(p.full) && Array.isArray(p.parts) && p.parts.length <= 2 && p.parts.every(jpeg);
+  });
+  if (!ok) throw new Error('頁面影像的格式不正確，請重新整理網頁再試一次');
+  if (pages.length > MAX_EXAM_PAGES) throw new Error('考卷超過 ' + MAX_EXAM_PAGES + ' 頁，請確認是否選錯檔案');
+  const json = JSON.stringify(pages.map(function (p) { return { full: p.full, parts: p.parts, wide: !!p.wide }; }));
+  if (json.length > MAX_PAGES_BYTES) throw new Error('頁面影像太大，請確認檔案頁數');
+  return saveFile_('考卷', safeName_(name) + '（頁面影像）.json', Utilities.newBlob(json, 'application/json'));
+}
+
+function loadPages_(v) {
+  if (!v['頁面影像ID']) throw fatal_('還沒有頁面影像，請在檢查者網頁按「重新檢查」');
+  return JSON.parse(DriveApp.getFileById(v['頁面影像ID']).getBlob().getDataAsString());
+}

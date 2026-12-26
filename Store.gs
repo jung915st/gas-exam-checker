@@ -112,3 +112,11 @@ function setupSheets_() {
     .filter(function (d) { return have.indexOf(d[0]) < 0; })
     .map(function (d) { return { 項目: d[0], 值: d[1], 說明: d[2] }; }));
 }
+
+/** 程式更新後，檢查者第一次開網頁時補上新的欄位標題與設定項目 */
+function upgradeSheets_() {
+  const props = PropertiesService.getScriptProperties();
+  if (props.getProperty('SHEETS_VERSION') === APP_VERSION) return;
+  withLock_(setupSheets_);
+  props.setProperty('SHEETS_VERSION', APP_VERSION);
+}

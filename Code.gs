@@ -46,6 +46,7 @@ function requireAssignment_(assignmentId, email) {
 function apiBoot() {
   const email = requireUser_();
   const admin = isAdmin_(email);
+  if (admin) upgradeSheets_();
   const sessions = rows_(SHEET.SESSIONS);
   const mine = rows_(SHEET.ASSIGNMENTS).filter(function (a) { return normalizeAccount_(a['命題教師帳號']) === email; });
   return {
@@ -62,7 +63,7 @@ function apiBoot() {
 function assignmentView_(a, session, admin) {
   const versions = where_(SHEET.VERSIONS, '分派ID', a['分派ID']).map(function (v) {
     const o = { id: v['版本ID'], no: Number(v['版次']), name: v['檔名'], at: v['上傳時間'], status: v['狀態'] };
-    if (admin) o.note = v['說明'];
+    if (admin) { o.note = v['說明']; o.hasPages = !!v['頁面影像ID']; }
     else if (o.status === STATUS.FAILED) o.status = STATUS.CHECKING; // 技術問題由檢查者處理，不讓教師重複上傳
     return o;
   }).reverse();
@@ -107,11 +108,10 @@ function apiUploadExam(form) {
       append_(SHEET.VERSIONS, {
         版本ID: id, 分派ID: a['分派ID'], 版次: no, 檔名: original, 檔案ID: file.getId(), 類型: type,
         上傳者: email, 上傳時間: now_(), 狀態: STATUS.CHECKING, 自我檢核: JSON.stringify(self),
+        說明: '等待命題教師的瀏覽器產生頁面影像。超過 10 分鐘還是這樣時，請按「重新檢查」。',
       });
       update_(SHEET.ASSIGNMENTS, a['分派ID'], { 狀態: STATUS.CHECKING });
-      enqueue_('考卷', id);
       log_(email, '上傳考卷', id, '第 ' + no + ' 版');
-      wakeQueue_();
       return { versionId: id, no: no };
     });
   } catch (e) {
@@ -135,6 +135,53 @@ function apiDownloadExam(versionId) {
   const blob = DriveApp.getFileById(v['檔案ID']).getBlob();
   withLock_(function () { log_(email, '下載考卷', v['版本ID'], ''); });
   return { name: v['檔名'], mime: v['類型'] === 'docx' ? MIME.DOCX : MIME.PDF, data: Utilities.base64Encode(blob.getBytes()) };
+}
+
+/** 可以重新產生影像或重新檢查的版本；其他人的考卷和「不存在」的訊息相同 */
+function requireCurrentVersion_(versionId, email) {
+  const v = find_(SHEET.VERSIONS, String(versionId || ''));
+  if (!v) throw new Error('找不到這份考卷');
+  requireAssignment_(v['分派ID'], email);
+  if (v['狀態'] === STATUS.SUPERSEDED) throw new Error('只能檢查最新一版考卷');
+  if (v['狀態'] === STATUS.FINAL) throw new Error('這份考卷已定稿');
+  if (v['頁面影像ID'] && !isAdmin_(email)) throw new Error('這份考卷已經開始檢查');
+  return v;
+}
+
+/** 回傳考卷的 PDF 給瀏覽器轉成影像；docx 先在這裡轉檔 */
+function apiExamPdf(versionId) {
+  const email = requireUser_();
+  const v = requireCurrentVersion_(versionId, email);
+  if (v['PDF檔案ID'] || v['類型'] !== 'docx') {
+    return Utilities.base64Encode(DriveApp.getFileById(v['PDF檔案ID'] || v['檔案ID']).getBlob().getBytes());
+  }
+  const file = DriveApp.getFileById(v['檔案ID']);
+  const stats = docxStats_(docxPart_(file.getBlob(), 'word/document.xml'), docxPart_(file.getBlob(), 'word/styles.xml'));
+  const blob = docxToPdf_(file);
+  const pdf = saveFile_('考卷', safeName_(v['檔名'].replace(/\.docx$/i, '')) + '（系統轉檔）.pdf', blob);
+  withLock_(function () { update_(SHEET.VERSIONS, v['版本ID'], { PDF檔案ID: pdf.getId(), docx統計: JSON.stringify(stats) }); });
+  return Utilities.base64Encode(pdf.getBlob().getBytes());
+}
+
+/** 收下頁面影像並開始檢查 */
+function apiAttachPages(versionId, pages) {
+  const email = requireUser_();
+  const v = requireCurrentVersion_(versionId, email);
+  const file = savePages_(pages, v['檔名']);
+  try {
+    withLock_(function () {
+      requireCurrentVersion_(versionId, email);
+      cancelJobs_(v['版本ID']);
+      update_(SHEET.VERSIONS, v['版本ID'], { 頁面影像ID: file.getId() });
+      setVersionStatus_(v['版本ID'], STATUS.CHECKING, '');
+      enqueue_('考卷', v['版本ID']);
+      log_(email, '開始檢查', v['版本ID'], pages.length + ' 頁');
+      wakeQueue_();
+    });
+  } catch (e) {
+    file.setTrashed(true);
+    throw e;
+  }
 }
 
 // ---------- 網頁：檢查者 ----------
@@ -250,9 +297,7 @@ function apiRerun(kind, targetId) {
       update_(SHEET.TEXTBOOKS, targetId, { 狀態: '整理中', 說明: '' });
       enqueue_('教材', targetId);
     } else {
-      const v = find_(SHEET.VERSIONS, targetId);
-      if (!v || v['狀態'] === STATUS.SUPERSEDED) throw new Error('只能重新檢查最新一版考卷');
-      if (v['狀態'] === STATUS.FINAL) throw new Error('這份考卷已定稿');
+      if (!requireCurrentVersion_(targetId, email)['頁面影像ID']) throw new Error('還沒有頁面影像，請重新整理網頁再按「重新檢查」');
       cancelJobs_(targetId);
       setVersionStatus_(targetId, STATUS.CHECKING, '');
       enqueue_('考卷', targetId);
@@ -269,11 +314,15 @@ function apiResult(versionId) {
   const a = requireAssignment_(v['分派ID'], email);
   const questions = questionsOf_(v['版本ID']);
   const order = { 必改: 0, 建議: 1, 參考: 2 };
+  const all = where_(SHEET.FINDINGS, '版本ID', v['版本ID']);
   return {
     versionId: v['版本ID'], no: Number(v['版次']), grade: a['年級'], subject: a['科目'], status: v['狀態'], note: v['說明'],
     questions: questions,
     blueprint: blueprint_(unitsOf_(a['分派ID']), questions, SUBJECTS[a['科目']], settingNumber_('配分差距門檻')),
-    findings: where_(SHEET.FINDINGS, '版本ID', v['版本ID']).map(function (f) {
+    rejected: all.filter(isRejected_).map(function (f) {
+      return { id: f['建議ID'], no: f['題號'], problem: f['問題說明'], why: f['AI複核'].replace(/^不成立：/, '') };
+    }),
+    findings: all.filter(function (f) { return !isRejected_(f); }).map(function (f) {
       return {
         id: f['建議ID'], no: f['題號'], category: f['類別'], severity: f['重要性'], original: f['原文'], problem: f['問題說明'],
         suggestion: f['建議改法'], evidence: f['教材依據'], confidence: f['把握程度'],

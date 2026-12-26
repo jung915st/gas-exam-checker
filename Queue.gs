@@ -3,7 +3,7 @@
  * 所以就算執行被中斷，下次也會從同一步繼續。
  */
 
-const EXAM_STEPS = ['準備檔案', '拆題與範圍', '錯字與語句', '排版與檢核', '完成'];
+const EXAM_STEPS = ['拆題與範圍', '錯字與語句', '試做題目', '排版與檢核', '複核建議', '完成'];
 const TEXTBOOK_STEPS = ['整理教材'];
 const MAX_TRIES = 3;
 /** AI 忙線或逾時：第 n 次失敗後等幾分鐘再試，全部用完才算失敗（合計約 5 小時） */
@@ -173,7 +173,7 @@ function textbookStep_(textbookId, ai) {
   const names = units.map(function (u) { return u.name; });
   const file = DriveApp.getFileById(t['檔案ID']);
   const pdf = t['類型'] === 'docx' ? docxToPdf_(file) : file.getBlob();
-  const out = callGemini_(textbookId, '整理教材', digestPrompt_(a, units), pdf, digestSchema_(), ai);
+  const out = callGemini_(textbookId, '整理教材', digestPrompt_(a, units), pdfParts_(pdf), digestSchema_(), ai);
   return function () {
     deleteWhere_(SHEET.DIGESTS, '教材ID', textbookId);
     append_(SHEET.DIGESTS, out.units.map(function (u) {
@@ -194,24 +194,15 @@ function examStep_(versionId, step, ai) {
   const levels = SUBJECTS[a['科目']];
   const threshold = settingNumber_('配分差距門檻');
 
-  if (step === '準備檔案') {
-    if (v['類型'] !== 'docx') return function () { update_(SHEET.VERSIONS, versionId, { PDF檔案ID: v['檔案ID'] }); };
-    const file = DriveApp.getFileById(v['檔案ID']);
-    const xml = docxPart_(file.getBlob(), 'word/document.xml');
-    const stats = docxStats_(xml, docxPart_(file.getBlob(), 'word/styles.xml'));
-    const pdf = saveFile_('考卷', safeName_(v['檔名'].replace(/\.docx$/i, '')) + '（系統轉檔）.pdf', docxToPdf_(file));
-    return function () { update_(SHEET.VERSIONS, versionId, { PDF檔案ID: pdf.getId(), docx統計: JSON.stringify(stats) }); };
-  }
-
   const stats = v['docx統計'] ? JSON.parse(v['docx統計']) : null;
-  const pdfBlob = function () { return DriveApp.getFileById(v['PDF檔案ID']).getBlob(); };
+  const media = function () { return pageParts_(loadPages_(v)); };
   const examText = function () {
     return v['類型'] === 'docx' ? docxText_(docxPart_(DriveApp.getFileById(v['檔案ID']).getBlob(), 'word/document.xml')) : '';
   };
 
   if (step === '拆題與範圍') {
     const digests = where_(SHEET.DIGESTS, '分派ID', a['分派ID']);
-    const out = callGemini_(versionId, step, extractPrompt_(a, units, levels, digests), pdfBlob(), extractSchema_(units, levels), ai);
+    const out = callGemini_(versionId, step, extractPrompt_(a, units, levels, digests), media(), extractSchema_(units, levels), ai);
     const qs = normalizeQuestions_(out.questions, units, levels, digests);
     if (!qs.length) throw new Error('AI 沒有讀到任何題目，請確認檔案內容');
     const bp = blueprint_(units, qs, levels, threshold);
@@ -239,15 +230,24 @@ function examStep_(versionId, step, ai) {
   if (step === '錯字與語句') {
     const intentional = where_(SHEET.QUESTIONS, '版本ID', versionId)
       .filter(function (q) { return q['刻意出錯題'] === '是'; }).map(function (q) { return q['題號']; });
-    const out = callGemini_(versionId, step, languagePrompt_(a, intentional), pdfBlob(), languageSchema_(), ai);
+    const out = callGemini_(versionId, step, languagePrompt_(a, intentional), media(), languageSchema_(), ai);
     const found = verifyQuotes_(out.findings, examText());
+    return function () { appendFindings_(versionId, found); };
+  }
+
+  if (step === '試做題目') {
+    const out = callGemini_(versionId, step, solvePrompt_(a, questionsOf_(versionId)), media(), solveSchema_(), ai);
+    const found = verifyQuotes_(out.answers.filter(function (x) { return ANSWER_ISSUES[x.issue]; }).map(function (x) {
+      return finding_('答案爭議', ANSWER_ISSUES[x.issue], x.issue + '：' + x.problem,
+        { no: x.no, original: x.original, suggestion: x.suggestion, confidence: x.confidence });
+    }), examText());
     return function () { appendFindings_(versionId, found); };
   }
 
   if (step === '排版與檢核') {
     const session = find_(SHEET.SESSIONS, a['場次ID']);
     const bp = blueprint_(units, questionsOf_(versionId), levels, threshold);
-    const out = callGemini_(versionId, step, layoutPrompt_(a, session, bp, stats), pdfBlob(), layoutSchema_(), ai);
+    const out = callGemini_(versionId, step, layoutPrompt_(a, session, bp, stats), media(), layoutSchema_(), ai);
     return function () {
       append_(SHEET.CHECKLIST, CHECKLIST.filter(function (c) { return c.by === 'ai'; }).map(function (c) {
         const r = out.checklist.filter(function (x) { return x.id === c.id; })[0];
@@ -257,8 +257,27 @@ function examStep_(versionId, step, ai) {
     };
   }
 
+  if (step === '複核建議') {
+    // 範圍與配分由系統計算，不需要 AI 複核
+    const list = where_(SHEET.FINDINGS, '版本ID', versionId).filter(function (f) { return ['範圍', '配分'].indexOf(f['類別']) < 0; });
+    if (!list.length) return function () {};
+    const out = callGemini_(versionId, step, reviewPrompt_(a, list), media(), reviewSchema_(), ai);
+    return function () {
+      list.forEach(function (f, i) {
+        const r = out.reviews.filter(function (x) { return x.id === i + 1; })[0] || { verdict: '不確定', reason: 'AI 沒有回答這一項' };
+        const patch = { AI複核: r.verdict + '：' + r.reason };
+        if (r.verdict === '不確定') {
+          patch['把握程度'] = '低';
+          if (f['重要性'] === '必改') patch['重要性'] = '建議';
+        }
+        update_(SHEET.FINDINGS, f['建議ID'], patch);
+      });
+    };
+  }
+
   if (step === '完成') {
     return function () {
+      reconcileChecklist_(versionId, units);
       setVersionStatus_(versionId, STATUS.REVIEW, '');
       notifyAdmin_(a);
     };
@@ -277,6 +296,27 @@ function appendFindings_(versionId, list) {
       問題說明: f.problem, 建議改法: f.suggestion, 教材依據: f.evidence || '', 把握程度: f.confidence, 檢查者確認: '待確認',
     };
   }));
+}
+
+function isRejected_(f) { return f['AI複核'].indexOf('不成立') === 0; }
+
+/** 讓檢核表和建議清單一致：AI 分兩次作答，可能一邊列出錯字、一邊又評為完全做到 */
+function reconcileChecklist_(versionId, units) {
+  const found = where_(SHEET.FINDINGS, '版本ID', versionId).filter(function (f) { return !isRejected_(f) && f['重要性'] !== '參考'; });
+  const rows = where_(SHEET.CHECKLIST, '版本ID', versionId);
+  rows.forEach(function (c) {
+    if (c['檢查方式'] !== 'AI 初判') return;
+    const id = Number(c['項次']);
+    if (id === 2 && !units.some(function (u) { return u.periods > 0; })) {
+      Object.assign(c, { 結果: '無法判斷', 說明: '沒有填授課節數，無法比對教材比例' });
+    }
+    const hits = found.filter(function (f) { return (CHECKLIST_LINKS[id] || []).indexOf(f['類別']) >= 0; });
+    if (hits.length && c['結果'] === '完全做到') {
+      Object.assign(c, { 結果: '部分做到', 說明: '有 ' + hits.length + ' 項建議：' + hits.map(function (f) { return f['題號'] || '整份'; }).join('、') });
+    }
+  });
+  deleteWhere_(SHEET.CHECKLIST, '版本ID', versionId);
+  append_(SHEET.CHECKLIST, rows);
 }
 
 function appendSelfCheck_(versionId, json) {

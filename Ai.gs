@@ -32,6 +32,17 @@ function findingsSchema_() {
   }));
 }
 function languageSchema_() { return obj_({ findings: findingsSchema_() }); }
+/** 試做時發現的問題 → 建議的重要性；「看不清楚」是 AI 的限制，不列為考卷的問題 */
+const ANSWER_ISSUES = { 沒有問題: '', 看不清楚: '', 前後矛盾: '必改', 條件不足: '必改', 無解: '必改', 多個答案但沒說明: '建議' };
+function solveSchema_() {
+  return obj_({ answers: arr_(obj_({
+    no: STR, work: STR, answer: STR, issue: enum_(Object.keys(ANSWER_ISSUES)),
+    original: STR, problem: STR, suggestion: STR, confidence: enum_(['高', '中', '低']),
+  })) });
+}
+function reviewSchema_() {
+  return obj_({ reviews: arr_(obj_({ id: { type: 'integer' }, recheck: STR, verdict: enum_(['成立', '不成立', '不確定']), reason: STR })) });
+}
 function layoutSchema_() {
   return obj_({
     checklist: arr_(obj_({ id: { type: 'integer' }, result: enum_(RATINGS), note: STR })),
@@ -39,8 +50,13 @@ function layoutSchema_() {
   });
 }
 
-/** 考卷常用白色文字藏答案，畫面看不到但 PDF 文字層還在 */
-const EXAM_RULES = '以頁面上看得到的內容為準。檔案的文字層可能藏有白色的答案，不要當成印在考卷上，也不要因此判為答案外洩或排版錯誤。直書考卷請由右至左閱讀。';
+/** 考卷一律送影像而不送 PDF：PDF 的文字層常藏有白色的解答，Gemini 會一併讀到而誤判 */
+const EXAM_RULES = [
+  '附件是考卷逐頁的影像：每頁先給整頁，再給同一頁的局部放大圖。放大圖只用來看清小字、注音和圖形，內容與整頁重複，不要重複計算。',
+  '作答的括號和空格是空白的，沒有附解答，所以不要評論「考卷上的答案」。',
+  '直書考卷由右至左閱讀，常分上下兩欄，上欄讀完再讀下欄。',
+  '讀圖表時先核對圖例的線條樣式（實線、虛線）與每個數字屬於哪一條線；讀圖形時先看清每個頂點、角度與邊長標示的位置。',
+].join('\n');
 
 const COMMON_RULES = [
   '你協助臺灣的國民小學檢查定期評量考卷，一律用臺灣繁體中文與臺灣用語回答。',
@@ -83,8 +99,8 @@ function extractPrompt_(a, units, levels, digests) {
 function languagePrompt_(a, intentional) {
   return [COMMON_RULES, EXAM_RULES, '',
     '附件是 ' + a['年級'] + '年級' + a['科目'] + '的定期評量考卷。請逐題校對，只列出確實有問題的地方；沒有問題就回傳空陣列，不要為了湊數而列。',
-    '檢查：錯別字、漏字多字、標點、病句與語意不清、中國大陸用語、' + (a['科目'] === '英語' ? '英文拼字與文法、' : '')
-      + '一題多解或無解、答案有爭議、前後題互相提示答案、選擇題題幹不完整、選項重複、雙重否定、題號或圖表對應錯誤。',
+    '檢查：錯別字、漏字多字、標點、病句、語詞重複與語意不清、中國大陸用語、' + (a['科目'] === '英語' ? '英文拼字與文法、' : '')
+      + '前後題互相提示答案、選擇題題幹不完整、選項重複、雙重否定、題號或圖表對應錯誤。答案是否正確或有爭議由另一個步驟檢查，這裡不要列。',
     '- original 必須逐字抄錄考卷上的原文片段，不可改寫；suggestion 寫出修改後的完整句子。',
     '- 題目故意要學生改錯、找錯或辨別的錯誤不是錯字，不要列出。國字注音題、注音和填空的空格也不是漏字。',
     '- 注音符號在圖片中容易看錯，對注音的意見 confidence 最高只能填「中」。',
@@ -95,11 +111,38 @@ function languagePrompt_(a, intentional) {
   ].join('\n');
 }
 
+/** 逐題試做，才能找出條件矛盾、無解或多個答案的題目 */
+function solvePrompt_(a, questions) {
+  return [COMMON_RULES, EXAM_RULES, '',
+    '附件是 ' + a['年級'] + '年級' + a['科目'] + '的定期評量考卷。請以學生的角度逐題作答，藉此檢查題目本身有沒有問題。',
+    '- 下列每一題都要有一筆結果，no 照抄。work 簡要寫出依據或計算過程，answer 寫出答案；造句等開放題寫一個可接受的答案。',
+    '- 作答後再讀一次題目，逐句核對題目的條件彼此是否相容、是否足夠、答案是否唯一，再選 issue。',
+    '- 前後矛盾＝題目的敘述或條件互相衝突，即使學生猜得出題意也算；多個答案但沒說明＝有兩個以上合理答案，而大題與題目都沒有說可以複選或答案不唯一。開放題和本來就要求列出全部答案的題目不算。',
+    '- 圖或字看不清楚就選「看不清楚」，不要猜。',
+    '- issue 不是「沒有問題」時，original 逐字抄錄有問題的原文，problem 說明理由，suggestion 寫出修改後的完整題目；否則三項都填空字串。',
+    '', '## 題目清單', questions.map(function (q) { return '- ' + q.no + '：' + q.text; }).join('\n'),
+  ].join('\n');
+}
+
+/** 第二次獨立查核，減少誤判 */
+function reviewPrompt_(a, findings) {
+  return [COMMON_RULES, EXAM_RULES, '',
+    '附件是 ' + a['年級'] + '年級' + a['科目'] + '的定期評量考卷。下面是另一位審題者的意見，其中可能有誤判。請逐條查核。',
+    '- 每一條都先回到影像找出那一題，自己重新閱讀、重新計算，把過程寫在 recheck，再和意見比較，不要受原意見影響。',
+    '- 成立＝影像上確實有這段原文，而且問題確實存在；不成立＝看錯字、看錯圖、算錯、把題目故意設計的錯誤當成錯誤，或根本沒有這個問題；不確定＝影像看不清楚或見仁見智。',
+    '- reason 用一句話說明判斷理由。',
+    '', '## 意見', findings.map(function (f, i) {
+      return [i + 1 + '. 題號 ' + (f['題號'] || '（整份）') + '｜' + f['類別'], '原文：' + f['原文'], '問題：' + f['問題說明'], '建議：' + f['建議改法']].join('\n');
+    }).join('\n\n'),
+  ].join('\n');
+}
+
 function layoutPrompt_(a, session, bp, stats) {
   const items = CHECKLIST.filter(function (c) { return c.by === 'ai'; });
   return [COMMON_RULES, EXAM_RULES, '',
     '附件是考卷，請以審題教師的角度檢查版面並填寫審題檢核表。',
     '應有的標頭：學校「' + SCHOOL_NAME + '」、評量「' + session['名稱'] + '」、' + a['年級'] + '年級、' + a['科目'] + '，並有班級、座號、姓名欄位。',
+    '- 核對跨欄時，逐一看每一欄最後一題，它的選項、圖或後半段文字若在下一欄或下一頁才出現，就是跨欄或跨頁。',
     '- findings 只列版面、標頭與配分標示的問題：同一題跨頁或跨欄、圖片不清楚、作答空間不足、字太小、題號跳號、大題沒有標配分、標頭錯誤。沒有問題就回傳空陣列。',
     '- checklist 每一項都要回答。note 用一句話說明；「完全做到」以外的結果要指出題號。',
     stats ? '- 這份考卷由 docx 轉檔，注音、直書與文字方塊可能位移，版面問題的 confidence 最高只能填「中」。docx 統計：主要字級 ' + stats.mainSize + ' pt。' : '',
@@ -143,8 +186,25 @@ function busy_(message) {
 /** Gemini 優先服務的單價倍數。文件：https://ai.google.dev/gemini-api/docs/priority-inference */
 const PRIORITY_PRICE = 1.8;
 
-/** ai：{ model, thinking, priority } */
-function callGemini_(targetId, step, prompt, pdfBlob, schema, ai) {
+function pdfParts_(blob) {
+  return [{ type: 'document', mime_type: MIME.PDF, data: Utilities.base64Encode(blob.getBytes()) }];
+}
+
+/** pages：[{ full, parts, wide }]；full、parts 是 base64 的 JPEG，wide 表示橫向頁面、沿左右切開 */
+function pageParts_(pages) {
+  const out = [];
+  pages.forEach(function (p, i) {
+    const page = '第 ' + (i + 1) + ' 頁';
+    out.push({ type: 'text', text: page + '（整頁）' }, { type: 'image', mime_type: 'image/jpeg', data: p.full, resolution: 'high' });
+    p.parts.forEach(function (d, k) {
+      out.push({ type: 'text', text: page + '局部放大（' + (p.wide ? ['左半', '右半'] : ['上半', '下半'])[k] + '）' }, { type: 'image', mime_type: 'image/jpeg', data: d, resolution: 'ultra_high' });
+    });
+  });
+  return out;
+}
+
+/** media：pdfParts_ 或 pageParts_ 的結果；ai：{ model, thinking, priority } */
+function callGemini_(targetId, step, prompt, media, schema, ai) {
   const key = PropertiesService.getScriptProperties().getProperty('GEMINI_API_KEY');
   if (!key) throw fatal_('尚未設定 Gemini API 金鑰，請用試算表選單設定');
   const cap = settingNumber_('每月費用上限USD');
@@ -152,10 +212,7 @@ function callGemini_(targetId, step, prompt, pdfBlob, schema, ai) {
   const body = {
     model: ai.model,
     store: false, // 預設會在 Google 端保留 55 天；考卷是機密，不保留
-    input: [
-      { type: 'document', mime_type: MIME.PDF, data: Utilities.base64Encode(pdfBlob.getBytes()) },
-      { type: 'text', text: prompt },
-    ],
+    input: media.concat([{ type: 'text', text: prompt }]),
     generation_config: { thinking_level: ai.thinking },
     response_format: { type: 'text', mime_type: 'application/json', schema: schema },
   };
