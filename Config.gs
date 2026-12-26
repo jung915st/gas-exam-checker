@@ -13,7 +13,7 @@
  * 所以每一個都必須先呼叫 requireUser_()／requireAdmin_()。測試會檢查這件事。
  */
 
-const APP_VERSION = '0.2.0';
+const APP_VERSION = '0.2.1';
 
 const TZ = 'Asia/Taipei';
 const SCHOOL_NAME = '臺中市北區立人國小';
@@ -81,7 +81,8 @@ const HEADERS = {
 /** 「設定」分頁的預設值；初始化時只補缺少的項目，不覆蓋已修改的值 */
 const DEFAULT_SETTINGS = [
   ['AI模型', 'gemini-3.8-flash', 'Gemini 模型代碼'],
-  ['思考程度', 'medium', 'minimal、low、medium、high；越高越慢、越貴'],
+  ['備援模型', 'gemini-3.6-flash', 'AI模型忙線時交替改用；不想換模型就填和 AI模型 一樣的代碼'],
+  ['思考程度', 'medium', 'low、medium、high；越高越慢、越貴。整理教材固定用 low'],
   ['每月費用上限USD', '30', '估計費用達到上限就停止呼叫 AI'],
   ['輸入單價USD', '1.5', '每百萬 token；請依官網公告更新'],
   ['輸出單價USD', '7.5', '每百萬 token，含思考 token；請依官網公告更新'],

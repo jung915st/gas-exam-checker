@@ -52,7 +52,7 @@ const pdf = (name = 'exam.pdf', body = 'x') => new Blob('%PDF-1.7 ' + body, 'app
 const docx = (parts, name = 'exam.docx') => new Blob('PK' + JSON.stringify(parts), 'application/zip', name);
 
 function makeEnv() {
-  const state = { user: OWNER, sheets: {}, props: {}, files: {}, triggers: [], mails: [], fetches: [], alerts: [], ai: null, publicByDefault: false, locked: false, seq: 0 };
+  const state = { user: OWNER, sheets: {}, props: {}, files: {}, triggers: [], mails: [], fetches: [], alerts: [], ai: null, publicByDefault: false, locked: false, seq: 0, clock: '2020-01-01 10:00:00' };
   const mkItem = (extra) => {
     const it = {
       id: 'F' + (++state.seq), trashed: false, sharing: state.publicByDefault ? 'DOMAIN' : 'PRIVATE', editors: [], viewers: [],
@@ -84,7 +84,7 @@ function makeEnv() {
     LockService: { getScriptLock: () => ({ waitLock() { assert.ok(!state.locked, 'nested script lock'); state.locked = true; }, releaseLock() { state.locked = false; } }) },
     Session: { getActiveUser: () => ({ getEmail: () => state.user }), getEffectiveUser: () => ({ getEmail: () => OWNER }) },
     Utilities: {
-      formatDate: () => '2026-12-25 10:00:00', getUuid: () => String(++state.seq).padStart(12, '0').padEnd(32, '0'),
+      formatDate: () => state.clock, getUuid: () => String(++state.seq).padStart(12, '0').padEnd(32, '0'),
       base64Encode: (b) => Buffer.from(b.map((x) => x & 255)).toString('base64'),
       unzip: (b) => Object.entries(JSON.parse(b.bytes.slice(2).toString())).map(([n, c]) => new Blob(c, 'text/xml', n)),
     },

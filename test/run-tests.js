@@ -170,18 +170,64 @@ test('Gemini requests are not stored and the key only travels in the header', ()
   assert.strictEqual(e.api.rows_('用量紀錄')[0]['估計費用USD'], '0.0375'); // 10000*1.5 + 3000*7.5 per 1M
 });
 
-test('temporary errors retry three times, then the exam is marked failed and can be rerun', () => {
+test('busy errors keep retrying with the backup model in turn, then the exam is marked failed and can be rerun', () => {
   const e = setup();
   e.state.ai = () => ({ code: 503, raw: { error: { message: 'busy' } } });
   const { versionId } = e.upload(T1, e.a1);
   e.api.runQueue();
-  assert.strictEqual(e.state.fetches.length, 3);
+  assert.strictEqual(e.state.fetches.length, 10);
+  assert.deepStrictEqual(e.state.fetches.slice(0, 3).map((f) => f.body.model), ['gemini-3.8-flash', 'gemini-3.6-flash', 'gemini-3.8-flash']);
   assert.strictEqual(version(e, versionId)['狀態'], '檢查失敗');
   assert.match(version(e, versionId)['說明'], /503/);
   e.state.ai = goodAi();
   e.api.apiRerun('考卷', versionId); e.api.runQueue();
   assert.strictEqual(version(e, versionId)['狀態'], '待檢查者確認');
   assert.strictEqual(e.plain(e.api.apiResult(versionId)).questions.length, 2);
+});
+
+test('a busy AI is not called again until the waiting time is over', () => {
+  const e = setup();
+  const taipei = (ms) => new Date(ms + 8 * 3600e3).toISOString().slice(0, 19).replace('T', ' ');
+  e.state.clock = taipei(Date.now());
+  e.state.ai = () => ({ code: 503, raw: { error: { message: 'busy' } } });
+  const { versionId } = e.upload(T1, e.a1);
+  e.api.runQueue(); e.api.runQueue();
+  assert.strictEqual(e.state.fetches.length, 1);
+  assert.strictEqual(version(e, versionId)['狀態'], '檢查中');
+  assert.match(e.api.jobStatus_(e.api.rows_('工作佇列')[0]), /忙線/);
+  const job = e.api.rows_('工作佇列')[0];
+  e.api.update_('工作佇列', job['工作ID'], { 更新時間: taipei(Date.now() - 3 * 60e3) });
+  e.state.ai = goodAi();
+  e.api.runQueue();
+  assert.strictEqual(version(e, versionId)['狀態'], '待檢查者確認');
+});
+
+test('a timeout is treated as busy, a bad request stops at once', () => {
+  const e = setup();
+  e.state.ai = () => { throw new Error('逾時'); };
+  const a = e.upload(T1, e.a1).versionId;
+  e.api.runQueue();
+  assert.strictEqual(e.state.fetches.length, 10);
+  assert.match(version(e, a)['說明'], /逾時/);
+  e.state.fetches.length = 0;
+  e.state.ai = () => ({ code: 400, raw: { error: { message: 'bad' } } });
+  e.upload(T2, e.a2); e.api.runQueue();
+  assert.strictEqual(e.state.fetches.length, 1);
+});
+
+test('an exam waits until its own textbook is ready, other subjects do not', () => {
+  const e = setup();
+  const now = new Date(Date.now() + 8 * 3600e3).toISOString().slice(0, 19).replace('T', ' ');
+  e.state.clock = now;
+  e.api.apiUploadTextbook({ assignmentId: e.a1, file: pdf('book.pdf') });
+  const mine = e.upload(T1, e.a1).versionId;
+  const other = e.upload(T2, e.a2).versionId;
+  const good = goodAi();
+  e.state.ai = (b) => (b.response_format.schema.properties.units ? { code: 503, raw: {} } : good(b));
+  e.api.runQueue();
+  assert.strictEqual(version(e, mine)['狀態'], '檢查中');
+  assert.strictEqual(e.api.rows_('逐題分析').filter((q) => q['版本ID'] === mine).length, 0);
+  assert.strictEqual(version(e, other)['狀態'], '待檢查者確認');
 });
 
 test('rerun replaces results instead of duplicating them', () => {

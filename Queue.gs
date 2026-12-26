@@ -6,9 +6,14 @@
 const EXAM_STEPS = ['準備檔案', '拆題與範圍', '錯字與語句', '排版與檢核', '完成'];
 const TEXTBOOK_STEPS = ['整理教材'];
 const MAX_TRIES = 3;
+/** AI 忙線或逾時：第 n 次失敗後等幾分鐘再試，全部用完才算失敗（合計約 5 小時） */
+const BUSY_WAIT_MINUTES = [2, 5, 10, 20, 30, 30, 60, 60, 60];
 /** 超過這個時間就不再開始新的一步，留時間給最長 AI_TIMEOUT_SECONDS 的呼叫 */
-const START_BUDGET_MS = 120 * 1000;
+const START_BUDGET_MS = 40 * 1000;
 const RUNNER_LEASE_MS = 7 * 60 * 1000;
+
+/** 工作訊息以這個開頭，表示要拉長間隔再試 */
+const BUSY_PREFIX = 'AI 忙線：';
 
 const JOB = { WAIT: '等待', RUN: '執行中', DONE: '完成', FAIL: '失敗', CANCEL: '取消' };
 
@@ -22,6 +27,36 @@ function cancelJobs_(targetId) {
   where_(SHEET.JOBS, '對象ID', targetId).forEach(function (j) {
     if (j['狀態'] === JOB.WAIT || j['狀態'] === JOB.RUN) update_(SHEET.JOBS, j['工作ID'], { 狀態: JOB.CANCEL, 更新時間: now_() });
   });
+}
+
+/** 失敗過的工作要等間隔到了才再試；0 表示現在就可以做 */
+function waitMs_(job) {
+  const tries = Number(job['嘗試次數']);
+  if (!tries || job['訊息'].indexOf(BUSY_PREFIX) !== 0) return 0;
+  const minutes = BUSY_WAIT_MINUTES[Math.min(tries, BUSY_WAIT_MINUTES.length) - 1];
+  const last = new Date(job['更新時間'].replace(' ', 'T') + '+08:00').getTime();
+  return Math.max(0, last + minutes * 60000 - Date.now());
+}
+
+/** 可以開始的第一個工作。同一份分派的教材還在整理時，考卷先等，否則無法比對範圍。 */
+function nextJob_() {
+  const jobs = rows_(SHEET.JOBS).filter(function (j) { return j['狀態'] === JOB.WAIT; });
+  if (!jobs.length) return null;
+  const books = {};
+  const pending = {};
+  rows_(SHEET.TEXTBOOKS).forEach(function (t) { books[t['教材ID']] = t['分派ID']; });
+  jobs.forEach(function (j) { if (j['種類'] === '教材') pending[books[j['對象ID']]] = true; });
+  return jobs.filter(function (j) {
+    if (waitMs_(j) > 0) return false;
+    return j['種類'] === '教材' || !pending[find_(SHEET.VERSIONS, j['對象ID'])['分派ID']];
+  })[0] || null;
+}
+
+/** 顯示給檢查者看的目前進度 */
+function jobStatus_(job) {
+  if (!job || (job['狀態'] !== JOB.WAIT && job['狀態'] !== JOB.RUN)) return '';
+  const step = (job['種類'] === '教材' ? TEXTBOOK_STEPS : EXAM_STEPS)[Number(job['步驟'])];
+  return waitMs_(job) > 0 ? step + '：AI 忙線，稍後自動再試（已試 ' + job['嘗試次數'] + ' 次）' : step;
 }
 
 /** 一次性的觸發條件，讓上傳後很快開始；另有每 10 分鐘的固定觸發當保險 */
@@ -60,7 +95,7 @@ function runQueue() {
     if (Number(props.getProperty('RUNNER_UNTIL') || 0) > started) return false;
     props.setProperty('RUNNER_UNTIL', String(started + RUNNER_LEASE_MS));
     // 取得執行權時不會有別人在跑，仍標示「執行中」的是上次被中斷的工作
-    where_(SHEET.JOBS, '狀態', JOB.RUN).forEach(function (j) { retryOrFail_(j, '上次執行被中斷', false); });
+    where_(SHEET.JOBS, '狀態', JOB.RUN).forEach(function (j) { retryOrFail_(j, new Error('上次執行被中斷')); });
     return true;
   });
   if (!mine) return;
@@ -68,7 +103,7 @@ function runQueue() {
   try {
     while (true) {
       const job = withLock_(function () {
-        const next = where_(SHEET.JOBS, '狀態', JOB.WAIT)[0];
+        const next = nextJob_();
         if (!next || Date.now() - started > START_BUDGET_MS) { more = !!next; return null; }
         update_(SHEET.JOBS, next['工作ID'], { 狀態: JOB.RUN, 更新時間: now_() });
         return next;
@@ -88,9 +123,14 @@ function runStep_(job) {
   const id = job['工作ID'];
   const steps = job['種類'] === '教材' ? TEXTBOOK_STEPS : EXAM_STEPS;
   const step = Number(job['步驟']);
+  // 重試時交替使用備援模型；整理教材頁數多但不需深入推理，用 low 才不會逾時
+  const ai = {
+    model: setting_(Number(job['嘗試次數']) % 2 ? '備援模型' : 'AI模型'),
+    thinking: job['種類'] === '教材' ? 'low' : setting_('思考程度'),
+  };
   try {
     // apply 在鎖內寫入結果，這時才確認工作沒有因為教師上傳新版而取消
-    const apply = job['種類'] === '教材' ? textbookStep_(job['對象ID']) : examStep_(job['對象ID'], steps[step]);
+    const apply = job['種類'] === '教材' ? textbookStep_(job['對象ID'], ai) : examStep_(job['對象ID'], steps[step], ai);
     withLock_(function () {
       if (find_(SHEET.JOBS, id)['狀態'] !== JOB.RUN) return;
       apply();
@@ -100,14 +140,15 @@ function runStep_(job) {
   } catch (e) {
     withLock_(function () {
       const cur = find_(SHEET.JOBS, id);
-      if (cur['狀態'] === JOB.RUN) retryOrFail_(cur, e.message, e.fatal);
+      if (cur['狀態'] === JOB.RUN) retryOrFail_(cur, e);
     });
   }
 }
 
-function retryOrFail_(job, message, fatal) {
+function retryOrFail_(job, error) {
   const tries = Number(job['嘗試次數']) + 1;
-  const failed = !!fatal || tries >= MAX_TRIES;
+  const failed = !!error.fatal || tries >= (error.busy ? BUSY_WAIT_MINUTES.length + 1 : MAX_TRIES);
+  const message = (error.busy ? BUSY_PREFIX : '') + error.message;
   update_(SHEET.JOBS, job['工作ID'], { 狀態: failed ? JOB.FAIL : JOB.WAIT, 嘗試次數: tries, 更新時間: now_(), 訊息: message });
   if (!failed) return;
   if (job['種類'] === '教材') {
@@ -123,14 +164,14 @@ function setVersionStatus_(versionId, status, note) {
 }
 
 // ---------- 各步驟：回傳一個在鎖內執行的寫入函式 ----------
-function textbookStep_(textbookId) {
+function textbookStep_(textbookId, ai) {
   const t = find_(SHEET.TEXTBOOKS, textbookId);
   const a = find_(SHEET.ASSIGNMENTS, t['分派ID']);
   const units = unitsOf_(a['分派ID']);
   const names = units.map(function (u) { return u.name; });
   const file = DriveApp.getFileById(t['檔案ID']);
   const pdf = t['類型'] === 'docx' ? docxToPdf_(file) : file.getBlob();
-  const out = callGemini_(textbookId, '整理教材', digestPrompt_(a, units), pdf, digestSchema_());
+  const out = callGemini_(textbookId, '整理教材', digestPrompt_(a, units), pdf, digestSchema_(), ai);
   return function () {
     deleteWhere_(SHEET.DIGESTS, '教材ID', textbookId);
     append_(SHEET.DIGESTS, out.units.map(function (u) {
@@ -144,7 +185,7 @@ function textbookStep_(textbookId) {
   };
 }
 
-function examStep_(versionId, step) {
+function examStep_(versionId, step, ai) {
   const v = find_(SHEET.VERSIONS, versionId);
   const a = find_(SHEET.ASSIGNMENTS, v['分派ID']);
   const units = unitsOf_(a['分派ID']);
@@ -168,7 +209,7 @@ function examStep_(versionId, step) {
 
   if (step === '拆題與範圍') {
     const digests = where_(SHEET.DIGESTS, '分派ID', a['分派ID']);
-    const out = callGemini_(versionId, step, extractPrompt_(a, units, levels, digests), pdfBlob(), extractSchema_(units, levels));
+    const out = callGemini_(versionId, step, extractPrompt_(a, units, levels, digests), pdfBlob(), extractSchema_(units, levels), ai);
     const qs = normalizeQuestions_(out.questions, units, levels);
     if (!qs.length) throw new Error('AI 沒有讀到任何題目，請確認檔案內容');
     const bp = blueprint_(units, qs, levels, threshold);
@@ -196,7 +237,7 @@ function examStep_(versionId, step) {
   if (step === '錯字與語句') {
     const intentional = where_(SHEET.QUESTIONS, '版本ID', versionId)
       .filter(function (q) { return q['刻意出錯題'] === '是'; }).map(function (q) { return q['題號']; });
-    const out = callGemini_(versionId, step, languagePrompt_(a, intentional), pdfBlob(), languageSchema_());
+    const out = callGemini_(versionId, step, languagePrompt_(a, intentional), pdfBlob(), languageSchema_(), ai);
     const found = verifyQuotes_(out.findings, examText());
     return function () { appendFindings_(versionId, found); };
   }
@@ -204,7 +245,7 @@ function examStep_(versionId, step) {
   if (step === '排版與檢核') {
     const session = find_(SHEET.SESSIONS, a['場次ID']);
     const bp = blueprint_(units, questionsOf_(versionId), levels, threshold);
-    const out = callGemini_(versionId, step, layoutPrompt_(a, session, bp, stats), pdfBlob(), layoutSchema_());
+    const out = callGemini_(versionId, step, layoutPrompt_(a, session, bp, stats), pdfBlob(), layoutSchema_(), ai);
     return function () {
       append_(SHEET.CHECKLIST, CHECKLIST.filter(function (c) { return c.by === 'ai'; }).map(function (c) {
         const r = out.checklist.filter(function (x) { return x.id === c.id; })[0];

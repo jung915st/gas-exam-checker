@@ -164,11 +164,12 @@ function apiSession(sessionId) {
     assignments: where_(SHEET.ASSIGNMENTS, '場次ID', s['場次ID']).map(function (a) {
       const view = assignmentView_(a, s, true);
       view.textbooks = books.filter(function (t) { return t['分派ID'] === a['分派ID']; }).map(function (t) {
-        return { id: t['教材ID'], name: t['檔名'], status: t['狀態'], note: t['說明'] };
+        const work = jobs.filter(function (j) { return j['對象ID'] === t['教材ID']; }).pop();
+        return { id: t['教材ID'], name: t['檔名'], status: t['狀態'], note: t['說明'] || (work && waitMs_(work) ? jobStatus_(work) : '') };
       });
       const cur = view.versions[0];
       const job = cur && jobs.filter(function (j) { return j['對象ID'] === cur.id; }).pop();
-      view.step = job && (job['狀態'] === JOB.WAIT || job['狀態'] === JOB.RUN) ? EXAM_STEPS[Number(job['步驟'])] : '';
+      view.step = jobStatus_(job);
       return view;
     }).sort(function (x, y) {
       return GRADES.indexOf(x.grade) - GRADES.indexOf(y.grade) || Object.keys(SUBJECTS).indexOf(x.subject) - Object.keys(SUBJECTS).indexOf(y.subject);

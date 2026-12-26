@@ -2,7 +2,7 @@
 
 const GEMINI_URL = 'https://generativelanguage.googleapis.com/v1beta/interactions';
 /** 單次呼叫上限；佇列只在剩餘時間足夠時才開始下一步（GAS 每次執行最多 6 分鐘） */
-const AI_TIMEOUT_SECONDS = 200;
+const AI_TIMEOUT_SECONDS = 280;
 
 const STR = { type: 'string' };
 function enum_(values) { return { type: 'string', enum: values }; }
@@ -133,40 +133,53 @@ function parseAiResponse_(json) {
   }
 }
 
-function callGemini_(targetId, step, prompt, pdfBlob, schema) {
+/** 忙線、逾時這類過一段時間就會好的錯誤；佇列會拉長間隔重試 */
+function busy_(message) {
+  const e = new Error(message);
+  e.busy = true;
+  return e;
+}
+
+/** ai：{ model, thinking } */
+function callGemini_(targetId, step, prompt, pdfBlob, schema, ai) {
   const key = PropertiesService.getScriptProperties().getProperty('GEMINI_API_KEY');
   if (!key) throw fatal_('尚未設定 Gemini API 金鑰，請用試算表選單設定');
   const cap = settingNumber_('每月費用上限USD');
   if (monthCost_() >= cap) throw fatal_('本月 AI 估計費用已達上限 US$' + cap + '，可在「設定」分頁調整');
-  const model = setting_('AI模型');
-  const res = UrlFetchApp.fetch(GEMINI_URL, {
+  const request = {
     method: 'post', contentType: 'application/json', muteHttpExceptions: true, timeoutSeconds: AI_TIMEOUT_SECONDS,
     headers: { 'x-goog-api-key': key },
     payload: JSON.stringify({
-      model: model,
+      model: ai.model,
       store: false, // 預設會在 Google 端保留 55 天；考卷是機密，不保留
       input: [
         { type: 'document', mime_type: MIME.PDF, data: Utilities.base64Encode(pdfBlob.getBytes()) },
         { type: 'text', text: prompt },
       ],
-      generation_config: { thinking_level: setting_('思考程度') },
+      generation_config: { thinking_level: ai.thinking },
       response_format: { type: 'text', mime_type: 'application/json', schema: schema },
     }),
-  });
+  };
+  let res;
+  try {
+    res = UrlFetchApp.fetch(GEMINI_URL, request);
+  } catch (e) {
+    throw busy_('AI 服務沒有在時間內回應（' + ai.model + '）：' + e.message);
+  }
   const code = res.getResponseCode();
   let json = {};
   try { json = JSON.parse(res.getContentText()); } catch (e) { /* 非 JSON 時以狀態碼處理 */ }
   if (Array.isArray(json)) json = json[0] || {};
   if (code !== 200) {
     const msg = 'AI 服務回應 ' + code + '：' + String((json.error && json.error.message) || '').slice(0, 300);
-    throw (code === 429 || code >= 500) ? new Error(msg) : fatal_(msg);
+    throw (code === 429 || code >= 500) ? busy_(msg) : fatal_(msg);
   }
   const u = json.usage || {};
   const input = Number(u.total_input_tokens) || 0;
   const output = (Number(u.total_output_tokens) || 0) + (Number(u.total_thought_tokens) || 0);
   const cost = (input * settingNumber_('輸入單價USD') + output * settingNumber_('輸出單價USD')) / 1e6;
   withLock_(function () {
-    append_(SHEET.USAGE, { 時間: now_(), 對象ID: targetId, 步驟: step, 模型: model, 輸入token: input, 輸出token: output, 估計費用USD: cost.toFixed(4) });
+    append_(SHEET.USAGE, { 時間: now_(), 對象ID: targetId, 步驟: step, 模型: ai.model, 輸入token: input, 輸出token: output, 估計費用USD: cost.toFixed(4) });
   });
   return parseAiResponse_(json);
 }
