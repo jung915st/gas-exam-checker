@@ -188,7 +188,7 @@ test('busy errors keep retrying with the backup model in turn, then the exam is 
   const { versionId } = e.upload(T1, e.a1);
   e.api.runQueue();
   assert.strictEqual(e.state.fetches.length, 10);
-  assert.deepStrictEqual(e.state.fetches.slice(0, 3).map((f) => f.body.model), ['gemini-3.8-flash', 'gemini-3.8-flash', 'gemini-helium']);
+  assert.deepStrictEqual(e.state.fetches.slice(0, 3).map((f) => f.body.model), ['gemini-3.6-flash', 'gemini-3.6-flash', 'gemini-helium']);
   assert.deepStrictEqual(e.state.fetches.slice(0, 5).map((f) => f.body.service_tier), [undefined, 'priority', undefined, 'priority', undefined]);
   assert.strictEqual(version(e, versionId)['狀態'], '檢查失敗');
   assert.match(version(e, versionId)['說明'], /503/);
@@ -311,16 +311,16 @@ const daily = { code: 429, raw: { error: { message: 'quota', details: [{ quotaId
 test('a model whose daily quota is used up is skipped at once and used again after the reset', () => {
   const e = setup();
   const good = goodAi();
-  e.state.ai = (b) => (b.model === 'gemini-3.8-flash' ? daily : good(b));
+  e.state.ai = (b) => (b.model === 'gemini-3.6-flash' ? daily : good(b));
   const { versionId } = e.upload(T1, e.a1); e.api.runQueue();
   assert.strictEqual(version(e, versionId)['狀態'], '待檢查者確認');
-  assert.strictEqual(models(e)[0], 'gemini-3.8-flash');
+  assert.strictEqual(models(e)[0], 'gemini-3.6-flash');
   assert.ok(models(e).length > 3 && models(e).slice(1).every((m) => m === 'gemini-helium'));
   assert.ok(Object.values(JSON.parse(e.state.props.AI_SKIP))[0] > Date.now() + 60e3);
-  e.state.props.AI_SKIP = JSON.stringify({ 'gemini-3.8-flash': Date.now() - 1 });
+  e.state.props.AI_SKIP = JSON.stringify({ 'gemini-3.6-flash': Date.now() - 1 });
   e.state.fetches.length = 0; e.state.ai = good;
   e.api.apiRerun('考卷', versionId); e.api.runQueue();
-  assert.strictEqual(models(e)[0], 'gemini-3.8-flash');
+  assert.strictEqual(models(e)[0], 'gemini-3.6-flash');
 });
 
 test('when every model is out of quota the exam waits without failing, then continues', () => {
@@ -328,7 +328,7 @@ test('when every model is out of quota the exam waits without failing, then cont
   e.state.ai = () => daily;
   const { versionId } = e.upload(T1, e.a1);
   e.api.runQueue(); e.api.runQueue();
-  assert.deepStrictEqual(models(e), ['gemini-3.8-flash', 'gemini-helium', 'gemini-4-hydrogen', 'gemini-3.6-flash']);
+  assert.deepStrictEqual(models(e), ['gemini-3.6-flash', 'gemini-helium', 'gemini-4-hydrogen', 'gemini-3.8-flash']);
   const job = e.api.rows_('工作佇列')[0];
   assert.deepStrictEqual([job['狀態'], job['嘗試次數']], ['等待', '0']);
   assert.match(e.api.jobStatus_(job), /額度用完/);
@@ -340,7 +340,7 @@ test('when every model is out of quota the exam waits without failing, then cont
 test('a rejected backup model or priority service is skipped, not fatal', () => {
   const e = setup();
   const good = goodAi();
-  e.state.ai = (b, n) => (b.service_tier || b.model === 'gemini-helium' ? { code: 400, raw: {} } : n <= 1 || b.model === 'gemini-3.8-flash' ? { code: 503, raw: {} } : good(b));
+  e.state.ai = (b, n) => (b.service_tier || b.model === 'gemini-helium' ? { code: 400, raw: {} } : n <= 1 || b.model === 'gemini-3.6-flash' ? { code: 503, raw: {} } : good(b));
   const { versionId } = e.upload(T1, e.a1); e.api.runQueue();
   assert.strictEqual(version(e, versionId)['狀態'], '待檢查者確認');
   assert.ok(models(e).filter((m) => m === 'gemini-helium').length <= 1);

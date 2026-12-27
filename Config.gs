@@ -83,8 +83,8 @@ const HEADERS = {
 
 /** 「設定」分頁的預設值；初始化時只補缺少的項目，不覆蓋已修改的值 */
 const DEFAULT_SETTINGS = [
-  ['AI模型', 'gemini-3.8-flash', 'Gemini 模型代碼'],
-  ['備援模型', 'gemini-helium, gemini-4-hydrogen, gemini-3.6-flash', 'AI模型忙線或額度用完時依序改用，可填多個並用逗號分開；不想換模型就填和 AI模型 一樣的代碼'],
+  ['AI模型', 'gemini-3.6-flash', 'Gemini 模型代碼'],
+  ['備援模型', 'gemini-helium, gemini-4-hydrogen, gemini-3.8-flash', 'AI模型忙線或額度用完時依序改用，可填多個並用逗號分開；不想換模型就填和 AI模型 一樣的代碼'],
   ['忙線時用優先服務', '是', '填「是」時，AI 忙線的重試會輪流改用 Gemini 優先服務（Priority），單價約為 1.8 倍'],
   ['思考程度', 'medium', 'low、medium、high；越高越慢、越貴。整理教材固定用 low'],
   ['每月費用上限USD', '30', '估計費用達到上限就停止呼叫 AI'],
