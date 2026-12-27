@@ -240,6 +240,8 @@ test('solving finds broken questions, and the review drops wrong findings and co
   assert.match(item(10).note, /一-1、一-5/);
   assert.strictEqual(item(7).result, '完全做到');
   assert.strictEqual(r.checklist.length, 20);
+  const review = e.state.fetches.map((f) => f.body).find((b) => b.response_format.schema.properties.reviews);
+  assert.match(review.input[review.input.length - 1].text, /標頭[^]*第二次定期評量/);
 });
 
 test('priority retries are priced higher unless Google downgraded them', () => {

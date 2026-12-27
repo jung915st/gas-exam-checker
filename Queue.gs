@@ -269,7 +269,7 @@ function examStep_(versionId, step, ai) {
     // 範圍與配分由系統計算，不需要 AI 複核
     const list = where_(SHEET.FINDINGS, '版本ID', versionId).filter(function (f) { return ['範圍', '配分'].indexOf(f['類別']) < 0; });
     if (!list.length) return function () {};
-    const out = callGemini_(versionId, step, reviewPrompt_(a, list), media(), reviewSchema_(), ai);
+    const out = callGemini_(versionId, step, reviewPrompt_(a, find_(SHEET.SESSIONS, a['場次ID']), list), media(), reviewSchema_(), ai);
     return function () {
       list.forEach(function (f, i) {
         const r = out.reviews.filter(function (x) { return x.id === i + 1; })[0] || { verdict: '不確定', reason: 'AI 沒有回答這一項' };

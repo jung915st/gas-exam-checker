@@ -125,11 +125,16 @@ function solvePrompt_(a, questions) {
 }
 
 /** 第二次獨立查核，減少誤判 */
-function reviewPrompt_(a, findings) {
+function headerRule_(a, session) {
+  return '應有的標頭：學校「' + SCHOOL_NAME + '」、評量「' + session['名稱'] + '」、' + a['年級'] + '年級、' + a['科目'] + '，並有班級、座號、姓名欄位。';
+}
+
+function reviewPrompt_(a, session, findings) {
   return [COMMON_RULES, EXAM_RULES, '',
     '附件是 ' + a['年級'] + '年級' + a['科目'] + '的定期評量考卷。下面是另一位審題者的意見，其中可能有誤判。請逐條查核。',
     '- 每一條都先回到影像找出那一題，自己重新閱讀、重新計算，把過程寫在 recheck，再和意見比較，不要受原意見影響。',
     '- 成立＝影像上確實有這段原文，而且問題確實存在；不成立＝看錯字、看錯圖、算錯、把題目故意設計的錯誤當成錯誤，或根本沒有這個問題；不確定＝影像看不清楚或見仁見智。',
+    '- 標頭的意見只看影像上有沒有這些內容，缺少就是成立，不要因為是出版社或通用試卷而放寬。' + headerRule_(a, session),
     '- reason 用一句話說明判斷理由。',
     '', '## 意見', findings.map(function (f, i) {
       return [i + 1 + '. 題號 ' + (f['題號'] || '（整份）') + '｜' + f['類別'], '原文：' + f['原文'], '問題：' + f['問題說明'], '建議：' + f['建議改法']].join('\n');
@@ -141,7 +146,7 @@ function layoutPrompt_(a, session, bp, stats) {
   const items = CHECKLIST.filter(function (c) { return c.by === 'ai'; });
   return [COMMON_RULES, EXAM_RULES, '',
     '附件是考卷，請以審題教師的角度檢查版面並填寫審題檢核表。',
-    '應有的標頭：學校「' + SCHOOL_NAME + '」、評量「' + session['名稱'] + '」、' + a['年級'] + '年級、' + a['科目'] + '，並有班級、座號、姓名欄位。',
+    headerRule_(a, session),
     '- 核對跨欄時，逐一看每一欄最後一題，它的選項、圖或後半段文字若在下一欄或下一頁才出現，就是跨欄或跨頁。',
     '- findings 只列版面、標頭與配分標示的問題：同一題跨頁或跨欄、圖片不清楚、作答空間不足、字太小、題號跳號、大題沒有標配分、標頭錯誤。沒有問題就回傳空陣列。',
     '- checklist 每一項都要回答。note 用一句話說明；「完全做到」以外的結果要指出題號。',
