@@ -318,7 +318,9 @@ function reconcileChecklist_(versionId, units) {
     if (id === 2 && !units.some(function (u) { return u.periods > 0; })) {
       Object.assign(c, { 結果: '無法判斷', 說明: '沒有填授課節數，無法比對教材比例' });
     }
-    const hits = found.filter(function (f) { return (CHECKLIST_LINKS[id] || []).indexOf(f['類別']) >= 0; });
+    const hits = found.filter(function (f) {
+      return id === 17 ? /^同一題跨/.test(f['問題說明']) : (CHECKLIST_LINKS[id] || []).indexOf(f['類別']) >= 0;
+    });
     if (hits.length && c['結果'] === '完全做到') {
       Object.assign(c, { 結果: '部分做到', 說明: '有 ' + hits.length + ' 項建議：' + hits.map(function (f) { return f['題號'] || '整份'; }).join('、') });
     }

@@ -21,7 +21,7 @@ function extractSchema_(units, levels) {
       section: STR, no: STR, type: STR, text: STR, points: { type: 'number' },
       unit: enum_(units.map(function (u) { return u.name; }).concat([UNIT_NONE])),
       level: enum_(levels), scope: enum_(SCOPES), evidence: STR, reason: STR,
-      intentionalError: { type: 'boolean' },
+      intentionalError: { type: 'boolean' }, start: STR, end: STR,
     })),
   });
 }
@@ -55,6 +55,7 @@ const EXAM_RULES = [
   '附件是考卷逐頁的影像：每頁先給整頁，再給同一頁的局部放大圖。放大圖只用來看清小字、注音和圖形，內容與整頁重複，不要重複計算。',
   '作答的括號和空格是空白的，沒有附解答，所以不要評論「考卷上的答案」。',
   '直書考卷由右至左閱讀，常分上下兩欄，上欄讀完再讀下欄。',
+  '一個詞常因換行而拆成兩半：這一行最後一個字要和下一行第一個字接起來讀（例如行尾「空」、下一行「格中」是「空格中」），不是漏字或錯字。',
   '讀圖表時先核對圖例的線條樣式（實線、虛線）與每個數字屬於哪一條線；讀圖形時先看清每個頂點、角度與邊長標示的位置。',
 ].join('\n');
 
@@ -88,6 +89,7 @@ function extractPrompt_(a, units, levels, digests) {
     '- 閱讀測驗的短文可以取自課外，只判斷題目考的能力，不能因為文章不在課本就判為教材無依據。先前年級或單元已學的基礎能力不算超出範圍。',
     '- evidence 寫出依據的單元與重點，不要寫頁碼（教材重點只有整個單元的頁碼，不知道確切在哪一頁）；reason 用一句話說明判定理由。',
     '- intentionalError：題目本來就要求學生找錯或改錯（改錯字、選出錯誤的用法等）時填 true。',
+    '- start、end：這一小題（連同選項與圖）從哪裡開始、到哪裡結束，寫成「頁-欄」，例如「2-1」。欄依閱讀順序編號：直書的上欄是 1、下欄是 2；橫書的左欄是 1、右欄是 2；沒有分欄就是 1。選項排到下一欄時，end 要寫下一欄。',
     '', '## 評量範圍', units.map(function (u) { return '- ' + u.name; }).join('\n'),
     '', '## 教材重點',
     digests.length ? digests.map(function (d) {
@@ -147,8 +149,8 @@ function layoutPrompt_(a, session, bp, stats) {
   return [COMMON_RULES, EXAM_RULES, '',
     '附件是考卷，請以審題教師的角度檢查版面並填寫審題檢核表。',
     headerRule_(a, session),
-    '- 核對跨欄時，逐一看每一欄最後一題，它的選項、圖或後半段文字若在下一欄或下一頁才出現，就是跨欄或跨頁。',
-    '- findings 只列版面、標頭與配分標示的問題：同一題跨頁或跨欄、圖片不清楚、作答空間不足、字太小、題號跳號、大題沒有標配分、標頭錯誤。沒有問題就回傳空陣列。',
+    '- 同一題跨頁或跨欄由系統另外檢查，不要列在 findings。',
+    '- findings 只列版面、標頭與配分標示的問題：圖片不清楚、作答空間不足、字太小、題號跳號、大題沒有標配分、標頭錯誤。沒有問題就回傳空陣列。',
     '- checklist 每一項都要回答。note 用一句話說明；「完全做到」以外的結果要指出題號。',
     stats ? '- 這份考卷由 docx 轉檔，注音、直書與文字方塊可能位移，版面問題的 confidence 最高只能填「中」。docx 統計：主要字級 ' + stats.mainSize + ' pt。' : '',
     '', '## 檢核項目', items.map(function (c) { return c.id + '. ' + c.text; }).join('\n'),

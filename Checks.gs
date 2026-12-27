@@ -51,7 +51,10 @@ function finding_(category, severity, problem, extra) {
   }, extra || {});
 }
 
-/** 由計算得出的建議：總分、各單元配分差距、範圍 */
+/** 題目位置「頁-欄」 */
+const PLACE = /^(\d+)-(\d+)$/;
+
+/** 由計算得出的建議：總分、各單元配分差距、範圍、跨頁跨欄 */
 function computedFindings_(bp, questions, threshold) {
   const out = [];
   const missing = questions.filter(function (q) { return !(Number(q.points) > 0); });
@@ -73,6 +76,13 @@ function computedFindings_(bp, questions, threshold) {
     out.push(finding_('範圍', q.scope === '疑似未教' ? '必改' : '建議',
       (q.scope === '疑似未教' ? '疑似用到評量範圍以外的單元：' : '在教材中找不到依據：') + (q.reason || ''),
       { no: q.no, original: q.text, evidence: q.evidence || '', suggestion: '請確認是否在本次評量範圍內', confidence: '中' }));
+  });
+  questions.forEach(function (q) {
+    const from = PLACE.exec(q.start || '');
+    const to = PLACE.exec(q.end || '');
+    if (!from || !to || from[0] === to[0]) return;
+    out.push(finding_('排版', '建議', '同一題' + (from[1] === to[1] ? '跨欄' : '跨頁') + '：從第 ' + from[1] + ' 頁第 ' + from[2] + ' 欄接到第 ' + to[1] + ' 頁第 ' + to[2] + ' 欄',
+      { no: q.no, original: q.text, suggestion: '調整版面，讓題目和選項排在同一欄', confidence: '中' }));
   });
   const loose = questions.filter(function (q) { return q.unit === UNIT_NONE && q.scope === '無法判斷'; });
   if (loose.length && loose.length < questions.length) {

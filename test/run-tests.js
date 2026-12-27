@@ -277,6 +277,17 @@ test('questions without a unit are listed once for the checker', () => {
   assert.deepStrictEqual(r.map((f) => [f.no, f.severity]), [['一-2、一-3', '參考']]);
 });
 
+test('a question that continues in another column or page is reported and marks checklist item 17', () => {
+  const e = setup();
+  e.state.ai = goodAi({ questions: [Q('一-1', { start: '2-1', end: '2-2' }), Q('一-2', { start: '2-2', end: '2-2' }), Q('一-3', { points: 0.0001, start: '1-2', end: '2-1' }), Q('一-4', { points: 0.0001, start: '第2頁', end: '2-1' })],
+    checklist: Array.from({ length: 17 }, (_, i) => ({ id: i + 1, result: '完全做到', note: 'ok' })) });
+  const { versionId } = e.upload(T1, e.a1); e.api.runQueue();
+  const r = e.plain(e.api.apiResult(versionId));
+  assert.deepStrictEqual(r.findings.filter((f) => f.category === '排版').map((f) => [f.no, f.problem.slice(0, 5)]), [['一-1', '同一題跨欄'], ['一-3', '同一題跨頁']]);
+  assert.strictEqual(r.checklist.find((c) => c.id === 17).result, '部分做到');
+  assert.strictEqual(r.checklist.find((c) => c.id === 16).result, '完全做到');
+});
+
 test('a busy AI is not called again until the waiting time is over', () => {
   const e = setup();
   const taipei = (ms) => new Date(ms + 8 * 3600e3).toISOString().slice(0, 19).replace('T', ' ');
