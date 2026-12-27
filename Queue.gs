@@ -31,6 +31,10 @@ function cancelJobs_(targetId) {
 
 /** 失敗過的工作要等間隔到了才再試；0 表示現在就可以做 */
 function waitMs_(job) {
+  return Math.max(aiWaitMs_(), busyWaitMs_(job));
+}
+
+function busyWaitMs_(job) {
   const tries = Number(job['嘗試次數']);
   if (!tries || job['訊息'].indexOf(BUSY_PREFIX) !== 0) return 0;
   const minutes = BUSY_WAIT_MINUTES[Math.min(tries, BUSY_WAIT_MINUTES.length) - 1];
@@ -56,6 +60,8 @@ function nextJob_() {
 function jobStatus_(job) {
   if (!job || (job['狀態'] !== JOB.WAIT && job['狀態'] !== JOB.RUN)) return '';
   const step = (job['種類'] === '教材' ? TEXTBOOK_STEPS : EXAM_STEPS)[Number(job['步驟'])];
+  const quota = aiWaitMs_();
+  if (quota > 0) return step + '：AI 額度用完，' + Utilities.formatDate(new Date(Date.now() + quota), 'Asia/Taipei', 'M/d HH:mm') + ' 後自動繼續';
   return waitMs_(job) > 0 ? step + '：AI 忙線，稍後自動再試（已試 ' + job['嘗試次數'] + ' 次）' : step;
 }
 
@@ -123,13 +129,11 @@ function runStep_(job) {
   const id = job['工作ID'];
   const steps = job['種類'] === '教材' ? TEXTBOOK_STEPS : EXAM_STEPS;
   const step = Number(job['步驟']);
-  // 忙線重試時輪流換優先服務與備援模型；整理教材頁數多但不需深入推理，用 low 才不會逾時
-  const turn = Number(job['嘗試次數']) % 4;
-  const ai = {
-    model: setting_(turn < 2 ? 'AI模型' : '備援模型'),
-    priority: turn % 2 === 1 && setting_('忙線時用優先服務') === '是',
-    thinking: job['種類'] === '教材' ? 'low' : setting_('思考程度'),
-  };
+  const options = aiOptions_();
+  if (!options.length) return withLock_(function () { update_(SHEET.JOBS, id, { 狀態: JOB.WAIT }); });
+  // 忙線重試時輪流換模型；整理教材頁數多但不需深入推理，用 low 才不會逾時
+  const ai = options[Number(job['嘗試次數']) % options.length];
+  ai.thinking = job['種類'] === '教材' ? 'low' : setting_('思考程度');
   try {
     // apply 在鎖內寫入結果，這時才確認工作沒有因為教師上傳新版而取消
     const apply = job['種類'] === '教材' ? textbookStep_(job['對象ID'], ai) : examStep_(job['對象ID'], steps[step], ai);
@@ -142,7 +146,11 @@ function runStep_(job) {
   } catch (e) {
     withLock_(function () {
       const cur = find_(SHEET.JOBS, id);
-      if (cur['狀態'] === JOB.RUN) retryOrFail_(cur, e);
+      if (e.skip) skipAi_(e.skip);
+      if (cur['狀態'] !== JOB.RUN) return;
+      // 額度用完或模型不能用不算失敗，馬上改用下一個可用的模型
+      if (e.skip) update_(SHEET.JOBS, id, { 狀態: JOB.WAIT, 訊息: '換模型：' + e.message });
+      else retryOrFail_(cur, e);
     });
   }
 }

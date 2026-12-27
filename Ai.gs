@@ -183,6 +183,61 @@ function busy_(message) {
   return e;
 }
 
+/** 這個模型（或優先服務）暫時不能用：key 是 aiKey_ 的結果，ms 是要跳過多久 */
+function unavailable_(message, key, ms) {
+  const e = busy_(message);
+  e.skip = { key: key, ms: ms };
+  return e;
+}
+
+function aiKey_(ai) {
+  return ai.model + (ai.priority ? '|優先' : '');
+}
+
+/** 設定的模型依序排列；備援模型可以填多個，用逗號、頓號或空白分開 */
+function aiModels_() {
+  const all = [setting_('AI模型')].concat(setting_('備援模型').split(/[\s,，、;；]+/)).map(function (m) { return m.trim(); });
+  return all.filter(function (m, i) { return m && all.indexOf(m) === i; });
+}
+
+/** { key: 可再使用的時間 }，只留還沒到期的 */
+function aiSkips_() {
+  const all = JSON.parse(PropertiesService.getScriptProperties().getProperty('AI_SKIP') || '{}');
+  Object.keys(all).forEach(function (k) { if (all[k] <= Date.now()) delete all[k]; });
+  return all;
+}
+
+function skipAi_(skip) {
+  const all = aiSkips_();
+  all[skip.key] = Date.now() + skip.ms;
+  PropertiesService.getScriptProperties().setProperty('AI_SKIP', JSON.stringify(all));
+}
+
+/** 目前可用的呼叫方式，忙線重試時依序輪流；空陣列表示全部都在等額度 */
+function aiOptions_() {
+  const skips = aiSkips_();
+  const out = [];
+  aiModels_().forEach(function (m) {
+    if (skips[m]) return;
+    out.push({ model: m, priority: false });
+    if (setting_('忙線時用優先服務') === '是' && !skips[m + '|優先']) out.push({ model: m, priority: true });
+  });
+  return out;
+}
+
+/** 全部模型都不能用時，最早還要等多久；0 表示現在就有可用的模型 */
+function aiWaitMs_() {
+  if (aiOptions_().length) return 0;
+  const skips = aiSkips_();
+  return Math.max(0, Math.min.apply(null, aiModels_().map(function (m) { return skips[m]; })) - Date.now());
+}
+
+/** Gemini 的每日額度在太平洋時間午夜重置（台灣時間下午 3 或 4 點） */
+function msToQuotaReset_() {
+  const t = Utilities.formatDate(new Date(), 'America/Los_Angeles', 'HH:mm:ss').split(':').map(Number);
+  return (86400 - t[0] * 3600 - t[1] * 60 - t[2]) * 1000 + 60000;
+}
+
 /** Gemini 優先服務的單價倍數。文件：https://ai.google.dev/gemini-api/docs/priority-inference */
 const PRIORITY_PRICE = 1.8;
 
@@ -234,8 +289,12 @@ function callGemini_(targetId, step, prompt, media, schema, ai) {
   if (Array.isArray(json)) json = json[0] || {};
   if (code !== 200) {
     const msg = 'AI 服務回應 ' + code + '：' + String((json.error && json.error.message) || '').slice(0, 300);
-    // 帳號若不能用優先服務會回 4xx，下一次重試改回一般服務
-    throw (code === 429 || code >= 500 || ai.priority) ? busy_(msg) : fatal_(msg);
+    if (code >= 500) throw busy_(msg);
+    // 額度以模型計算：每日額度用完就等到重置，其他情況（每分鐘額度）跳過幾分鐘
+    if (code === 429) throw unavailable_(msg, ai.model, /per ?day/i.test(res.getContentText()) ? msToQuotaReset_() : 5 * 60000);
+    // 優先服務或備援模型不能用（帳號不支援、代碼填錯）時改用別的；主要模型被拒絕才是真的錯誤
+    if (ai.priority || ai.model !== setting_('AI模型')) throw unavailable_(msg, aiKey_(ai), msToQuotaReset_());
+    throw fatal_(msg);
   }
   const u = json.usage || {};
   const input = Number(u.total_input_tokens) || 0;

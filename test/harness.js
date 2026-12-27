@@ -85,7 +85,7 @@ function makeEnv() {
     Session: { getActiveUser: () => ({ getEmail: () => state.user }), getEffectiveUser: () => ({ getEmail: () => OWNER }) },
     Utilities: {
       newBlob: (d, t) => new Blob(d, t, ''),
-      formatDate: () => state.clock, getUuid: () => String(++state.seq).padStart(12, '0').padEnd(32, '0'),
+      formatDate: (d, tz) => (tz === 'America/Los_Angeles' ? '12:00:00' : state.clock), getUuid: () => String(++state.seq).padStart(12, '0').padEnd(32, '0'),
       base64Encode: (b) => Buffer.from(b.map((x) => x & 255)).toString('base64'),
       unzip: (b) => Object.entries(JSON.parse(b.bytes.slice(2).toString())).map(([n, c]) => new Blob(c, 'text/xml', n)),
     },
