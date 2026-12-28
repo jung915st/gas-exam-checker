@@ -55,8 +55,8 @@
   <div v-if="!boot && !msg" class="card">載入中…</div>
 
   <div class="tabs" v-if="boot && boot.admin && boot.mine.length" style="margin-top:12px">
-    <button :class="{ on: view !== 'teacher' }" @click="view = 'admin'">檢查者管理</button>
-    <button :class="{ on: view === 'teacher' }" @click="view = 'teacher'">我的考卷</button>
+    <button :class="{ on: view !== 'teacher' }" @click="closeResult" :disabled="busy">檢查者管理</button>
+    <button :class="{ on: view === 'teacher' }" @click="openMine" :disabled="busy">我的考卷</button>
   </div>
 
   <!-- 出題教師 -->
@@ -220,7 +220,7 @@
             <td><finding-text :f="f"></finding-text><div class="hint" v-if="f.review">AI 複核：{{ f.review }}</div>
               <div v-if="f.reply"><b>教師回覆：</b>{{ f.reply }}<span v-if="f.reason">，{{ f.reason }}</span></div></td>
             <td><span :class="['tag', f.confirm === '待確認' ? 'info' : f.confirm === '刪除' ? '' : 'ok']">{{ f.confirm }}</span>
-              <div v-if="reviewing" style="margin-top:4px">
+              <div v-if="reviewing" style="margin-top:4px; white-space:nowrap">
                 <button class="small" v-if="f.confirm === '待確認' || f.confirm === '刪除'" @click="decide(f, '保留')" :disabled="busy">保留</button>
                 <button class="small" @click="edit = { ...f }" :disabled="busy">修改</button>
                 <button class="small" v-if="f.confirm !== '刪除'" @click="decide(f, '刪除')" :disabled="busy">刪除</button>
@@ -560,6 +560,7 @@ Vue.createApp({
     openResult(id) {
       return this.run(async () => { await this.fetchResult(id); this.tab = 'findings'; this.view = 'result'; });
     },
+    openMine() { this.view = 'teacher'; return this.run(() => this.reloadBoot()); },
     closeResult() { this.view = 'admin'; return this.loadSession(); },
     decide(f, confirm) {
       return this.run(async () => {
