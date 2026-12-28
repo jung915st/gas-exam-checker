@@ -447,6 +447,20 @@ test('docx files whose fractions or drawings would be lost in conversion must be
   assert.throws(() => up('<w:object w:dxaOrig="1"/><m:oMath><m:r/></m:oMath>'), /方程式.*內嵌圖形/);
   assert.strictEqual(Object.keys(e.state.files).length, before);
   up('<w:r><w:instrText> PAGE \\* MERGEFORMAT </w:instrText></w:r><w:r><w:instrText> SEQ \\n </w:instrText></w:r>');
+  // 防呆上線前已收下的 docx 也不能重新檢查，否則會照缺內容的轉檔再跑一次
+  const v = e.plain(e.api.rows_('考卷版本')).pop();
+  const lossy = docx({ 'word/document.xml': '<w:object w:dxaOrig="1"/>', 'word/styles.xml': '' });
+  Object.assign(e.state.files[v['檔案ID']], { getBlob: () => lossy.copyBlob() });
+  assert.throws(() => e.api.apiRerun('考卷', v['版本ID']), /內嵌圖形物件.*PDF/);
+});
+
+test('a new API key does not wait for the old project quota to reset', () => {
+  const e = setup();
+  e.state.props.AI_SKIP = JSON.stringify({ 'gemini-3.6-flash': Date.now() + 9e6 });
+  e.state.promptText = ' new-key ';
+  e.api.menuSetApiKey();
+  assert.strictEqual(e.state.props.GEMINI_API_KEY, 'new-key');
+  assert.ok(!('AI_SKIP' in e.state.props));
 });
 
 test('intentional-error questions are passed to the proofreading step', () => {

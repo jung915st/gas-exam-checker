@@ -110,6 +110,11 @@ function docxLosses_(xml) {
   return out;
 }
 
+function requireConvertible_(blob) {
+  const lost = docxLosses_(docxPart_(blob, 'word/document.xml'));
+  if (lost.length) throw new Error('這份 docx 含有' + lost.join('和') + '，轉檔時會遺失。請在 Word 按「另存新檔」選 PDF，再上傳 PDF');
+}
+
 function docDefaultSize_(stylesXml) {
   const d = /<w:docDefaults>[\s\S]*?<\/w:docDefaults>/.exec(stylesXml || '');
   const normal = /<w:style\b[^>]*w:default="1"[^>]*w:styleId="[^"]*"[^>]*>[\s\S]*?<\/w:style>/.exec(stylesXml || '');

@@ -85,10 +85,7 @@ function apiUploadExam(form) {
   const email = requireUser_();
   const a = requireAssignment_(form.assignmentId, email);
   const type = checkUpload_(form.file, MAX_EXAM_BYTES);
-  if (type === 'docx') {
-    const lost = docxLosses_(docxPart_(form.file, 'word/document.xml'));
-    if (lost.length) throw new Error('這份 docx 含有' + lost.join('和') + '，轉檔時會遺失。請在 Word 按「另存新檔」選 PDF，再上傳 PDF');
-  }
+  if (type === 'docx') requireConvertible_(form.file);
   const self = {};
   CHECKLIST.filter(function (c) { return c.by === 'self'; }).forEach(function (c) {
     const r = form['self' + c.id];
@@ -309,6 +306,8 @@ function apiDeleteTextbook(textbookId) {
 /** 重新檢查最新一版考卷，或重新整理教材 */
 function apiRerun(kind, targetId) {
   const email = requireAdmin_();
+  const exam = kind === '教材' ? null : find_(SHEET.VERSIONS, targetId);
+  if (exam && exam['類型'] === 'docx') requireConvertible_(DriveApp.getFileById(exam['檔案ID']).getBlob());
   withLock_(function () {
     if (kind === '教材') {
       if (!find_(SHEET.TEXTBOOKS, targetId)) throw new Error('找不到這份教材');
@@ -377,6 +376,7 @@ function menuSetApiKey() {
   const key = r.getResponseText().trim();
   if (!key) return;
   PropertiesService.getScriptProperties().setProperty('GEMINI_API_KEY', key);
+  PropertiesService.getScriptProperties().deleteProperty('AI_SKIP'); // 額度以專案計算，換金鑰後不必等舊專案重置
   ui.alert('已儲存。');
 }
 

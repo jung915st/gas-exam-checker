@@ -78,7 +78,7 @@ function makeEnv() {
     console: { log() {}, warn() {} },
     SpreadsheetApp: {
       getActiveSpreadsheet: () => ss, flush() {},
-      getUi() { if (state.web) throw new Error('Cannot call getUi from this context'); return { alert: (m) => state.alerts.push(m) }; },
+      getUi() { if (state.web) throw new Error('Cannot call getUi from this context'); return { Button: { OK: 'OK' }, ButtonSet: { OK_CANCEL: 'OK_CANCEL' }, alert: (m) => state.alerts.push(m), prompt: () => ({ getSelectedButton: () => 'OK', getResponseText: () => state.promptText }) }; },
     },
     PropertiesService: { getScriptProperties: () => ({ getProperty: (k) => (k in state.props ? state.props[k] : null), setProperty(k, v) { state.props[k] = String(v); }, deleteProperty(k) { delete state.props[k]; } }) },
     LockService: { getScriptLock: () => ({ waitLock() { assert.ok(!state.locked, 'nested script lock'); state.locked = true; }, releaseLock() { state.locked = false; } }) },
