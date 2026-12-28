@@ -267,7 +267,7 @@ function examStep_(versionId, step, ai) {
         return { 版本ID: versionId, 項次: c.id, 項目: c.text, 結果: r ? r.result : '無法判斷', 說明: r ? r.note : 'AI 沒有回答這一項', 檢查方式: 'AI 初判' };
       }));
       const known = where_(SHEET.FINDINGS, '版本ID', versionId).filter(isSplit_).map(function (f) { return f['題號']; });
-      appendFindings_(versionId, out.findings.concat(breakFindings_(out.breaks, known)));
+      appendFindings_(versionId, out.findings.filter(function (f) { return !isWrongHeaderFix_(f, session); }).concat(breakFindings_(out.breaks, known)));
     };
   }
 

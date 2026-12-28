@@ -105,6 +105,13 @@ function breakFindings_(breaks, known) {
   });
 }
 
+/** 標頭已經有正確的評量名稱，AI 卻建議改成別的名稱（多半是把學年度改成它以為的現在年份） */
+function isWrongHeaderFix_(f, session) {
+  const name = squash_(session['名稱']);
+  const to = squash_(f.suggestion);
+  return f.category === '標頭' && squash_(f.original).indexOf(name) >= 0 && /\d學年/.test(to) && to.indexOf(name) < 0;
+}
+
 function docxFindings_(stats, minSize) {
   if (!stats || !stats.mainSize || stats.mainSize >= minSize) return [];
   return [finding_('排版', '參考', '主要字級是 ' + stats.mainSize + ' pt，小於設定的 ' + minSize + ' pt',

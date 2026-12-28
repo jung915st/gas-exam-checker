@@ -508,6 +508,18 @@ test('a question split at a column break is reported from the break list without
   assert.deepStrictEqual(e.plain(e.api.apiResult(versionId)).findings.filter((f) => f.category === '排版').map((f) => f.no), ['一-1', '一-2']);
 });
 
+test('a correct exam name in the header is never "corrected" to another school year', () => {
+  const e = setup();
+  const sid = e.api.apiSaveSession({ name: '115學年上學期第二次評量' });
+  const a = e.assign({ sessionId: sid, subject: '自然' });
+  const head = '臺中市北區立人國小 115 學年上學期第二次評量 四年級自然';
+  const h = (original, suggestion) => ({ no: '標頭', category: '標頭', severity: '建議', original, problem: 'p', suggestion, confidence: '中' });
+  const good = goodAi();
+  e.state.ai = (b) => { const r = good(b); if (r.json.checklist) r.json.findings = [h(head, head.replace('115', '113')), h(head, '補上座號欄位'), h('自然考卷', head)]; return r; };
+  const { versionId } = e.upload(T1, a); e.api.runQueue();
+  assert.deepStrictEqual(e.plain(e.api.apiResult(versionId)).findings.filter((f) => f.category === '標頭').map((f) => f.suggestion), ['補上座號欄位', head]);
+});
+
 // ---------- 確認、回覆與定稿 ----------
 const typo = (no, problem) => ({ no, category: '錯字', severity: '必改', original: 'o' + no, problem, suggestion: 's' + no, confidence: '高' });
 /** An exam with three findings waiting for the checker */
