@@ -5,6 +5,7 @@ const { makeEnv, pdf, docx, Blob, OWNER } = require('./harness');
 const T1 = 'teacher1@mail.lres.tc.edu.tw';
 const T2 = 'teacher2@mail.lres.tc.edu.tw';
 const SELF = { self18: '完全做到', self19: '完全做到', self20: '完全做到' };
+const SECOND = 'gemini-4-hydrogen';
 const tests = [];
 const test = (name, fn) => tests.push([name, fn]);
 
@@ -17,9 +18,11 @@ function goodAi(over = {}) {
     if (props.units) return { json: { units: [{ unit: '第一課', inScope: true, points: ['甲'], keywords: ['乙'], pages: '1-5' }, { unit: '第九課', inScope: true, points: ['丙'], keywords: [], pages: '90' }] } };
     if (props.questions) return { json: { questions: over.questions || [Q('一-1'), Q('一-2', { unit: '第二課' })] } };
     if (props.checklist) return { json: { checklist: over.checklist || [{ id: 1, result: '完全做到', note: 'ok' }], findings: [] } };
-    if (props.answers) return { json: { answers: over.answers || [] } };
+    const again = body.model === SECOND && !over.second; // by default the second model finds nothing
+    if (props.answers) return { json: { answers: again ? [] : over.answers || [] } };
+    if (props.items) return { json: { items: over.items || [] } };
     if (props.reviews) return { json: { reviews: over.reviews || Array.from({ length: 20 }, (_, i) => ({ id: i + 1, recheck: 'r', verdict: '成立', reason: 'ok' })) } };
-    return { json: { findings: over.findings || [] } };
+    return { json: { findings: again ? [] : over.findings || [] } };
   };
 }
 function setup() {
@@ -70,7 +73,7 @@ test('every browser-callable function refuses teachers unless it is on the teach
   const e = setup();
   const { versionId } = e.upload(T1, e.a1);
   e.state.web = true;
-  const teacherOk = ['doGet', 'apiBoot', 'apiUploadExam', 'apiDownloadExam', 'apiExamPdf', 'apiAttachPages'];
+  const teacherOk = ['doGet', 'apiBoot', 'apiUploadExam', 'apiDownloadExam', 'apiExamPdf', 'apiAttachPages', 'apiSaveReplies'];
   const open = e.names.filter((n) => !n.endsWith('_') && !teacherOk.includes(n));
   assert.ok(open.length >= 10);
   const before = JSON.stringify(e.state.sheets);
@@ -171,7 +174,7 @@ test('a full check produces questions, blueprint, findings and a 20-item checkli
 test('Gemini requests are not stored and the key only travels in the header', () => {
   const e = setup();
   e.upload(T1, e.a1); e.api.runQueue();
-  assert.strictEqual(e.state.fetches.length, 4);
+  assert.strictEqual(e.state.fetches.length, 6);
   for (const f of e.state.fetches) {
     assert.strictEqual(f.body.store, false);
     assert.strictEqual(f.opt.headers['x-goog-api-key'], 'SECRET-KEY');
@@ -328,7 +331,7 @@ test('a model whose daily quota is used up is skipped at once and used again aft
   const { versionId } = e.upload(T1, e.a1); e.api.runQueue();
   assert.strictEqual(version(e, versionId)['狀態'], '待檢查者確認');
   assert.strictEqual(models(e)[0], 'gemini-3.6-flash');
-  assert.ok(models(e).length > 3 && models(e).slice(1).every((m) => m === 'gemini-helium'));
+  assert.ok(models(e).length > 3 && models(e).slice(1).every((m) => m === 'gemini-helium' || m === SECOND));
   assert.ok(Object.values(JSON.parse(e.state.props.AI_SKIP))[0] > Date.now() + 60e3);
   e.state.props.AI_SKIP = JSON.stringify({ 'gemini-3.6-flash': Date.now() - 1 });
   e.state.fetches.length = 0; e.state.ai = good;
@@ -341,7 +344,7 @@ test('when every model is out of quota the exam waits without failing, then cont
   e.state.ai = () => daily;
   const { versionId } = e.upload(T1, e.a1);
   e.api.runQueue(); e.api.runQueue();
-  assert.deepStrictEqual(models(e), ['gemini-3.6-flash', 'gemini-helium', 'gemini-4-hydrogen', 'gemini-3.8-flash']);
+  assert.deepStrictEqual(models(e), ['gemini-3.6-flash', 'gemini-helium', 'gemini-3.8-flash', SECOND]);
   const job = e.api.rows_('工作佇列')[0];
   assert.deepStrictEqual([job['狀態'], job['嘗試次數']], ['等待', '0']);
   assert.match(e.api.jobStatus_(job), /額度用完/);
@@ -441,6 +444,170 @@ test('intentional-error questions are passed to the proofreading step', () => {
   e.state.ai = goodAi({ questions: [Q('一-1'), Q('三-2', { intentionalError: true })] });
   e.upload(T1, e.a1); e.api.runQueue();
   assert.match(e.state.fetches[1].body.input.pop().text, /故意出錯.*三-2/);
+});
+
+// ---------- 雙模型 ----------
+const used = (e) => e.plain(e.api.rows_('用量紀錄')).map((u) => [u['步驟'], u['模型']]);
+test('proofreading and solving run once on each of two models, and the review drops duplicates', () => {
+  const e = setup();
+  const f = (problem) => ({ no: '一-1', category: '錯字', severity: '必改', original: 'o', problem, suggestion: 's', confidence: '高' });
+  const good = goodAi({ reviews: [{ id: 1, verdict: '成立', reason: 'x', duplicateOf: 0 }, { id: 2, verdict: '成立', reason: 'x', duplicateOf: 1 }, { id: 3, verdict: '成立', reason: 'x', duplicateOf: 3 }] });
+  e.state.ai = (b) => (b.response_format.schema.properties.findings && !b.response_format.schema.properties.checklist
+    ? { json: { findings: b.model === SECOND ? [f('same'), f('extra')] : [f('first')] } } : good(b));
+  e.api.apiUploadTextbook({ assignmentId: e.a1, file: pdf('book.pdf') });
+  const { versionId } = e.upload(T1, e.a1); e.api.runQueue();
+  assert.deepStrictEqual(used(e).slice(2, 6), [['錯字與語句', 'gemini-3.6-flash'], ['錯字與語句（第二模型）', SECOND], ['試做題目', 'gemini-3.6-flash'], ['試做題目（第二模型）', SECOND]]);
+  const r = e.plain(e.api.apiResult(versionId));
+  assert.deepStrictEqual(r.findings.map((x) => x.problem), ['first', 'extra']);
+  assert.match(r.rejected[0].why, /重複/);
+});
+
+test('the second pass avoids the model that did the first pass, and can be turned off', () => {
+  const e = setup();
+  const good = goodAi();
+  e.state.ai = (b) => (b.model === SECOND || b.model === 'gemini-3.6-flash' && e.state.fetches.length > 1 ? daily : good(b));
+  e.upload(T1, e.a1); e.api.runQueue();
+  assert.deepStrictEqual(used(e).slice(1, 3), [['錯字與語句', 'gemini-helium'], ['錯字與語句（第二模型）', 'gemini-3.8-flash']]);
+  const off = setup();
+  off.api.update_('設定', '第二模型', { 值: '無' });
+  const { versionId } = off.upload(T1, off.a1); off.api.runQueue();
+  assert.strictEqual(off.state.fetches.length, 4);
+  assert.strictEqual(version(off, versionId)['狀態'], '待檢查者確認');
+});
+
+test('a question split at a column break is reported from the break list without repeating it', () => {
+  const e = setup();
+  const br = (no, sameQuestion) => ({ page: 2, columnEnd: '尾' + no, nextColumnStart: '頭', sameQuestion, no });
+  const good = goodAi({ questions: [Q('一-1', { start: '1-1', end: '1-2' }), Q('一-2')] });
+  e.state.ai = (b) => { const r = good(b); if (r.json.checklist) r.json.breaks = [br('一-1', true), br('一-2', true), br('', false)]; return r; };
+  const { versionId } = e.upload(T1, e.a1); e.api.runQueue();
+  assert.deepStrictEqual(e.plain(e.api.apiResult(versionId)).findings.filter((f) => f.category === '排版').map((f) => f.no), ['一-1', '一-2']);
+});
+
+// ---------- 確認、回覆與定稿 ----------
+const typo = (no, problem) => ({ no, category: '錯字', severity: '必改', original: 'o' + no, problem, suggestion: 's' + no, confidence: '高' });
+/** An exam with three findings waiting for the checker */
+function reviewed() {
+  const e = setup();
+  e.state.ai = goodAi({ findings: [typo('一-1', '甲問題'), typo('一-2', '乙問題'), typo('一-3', '丙問題')] });
+  e.api.apiUploadTextbook({ assignmentId: e.a1, file: pdf('book.pdf') });
+  e.v1 = e.upload(T1, e.a1).versionId; e.api.runQueue();
+  e.state.mails.length = 0;
+  e.ids = e.plain(e.api.apiResult(e.v1)).findings.map((f) => f.id);
+  e.mine = (user = T1) => e.plain(e.as(user, () => e.api.apiBoot())).mine[0];
+  e.decide = (i, confirm, o) => e.api.apiSaveFinding({ versionId: e.v1, id: e.ids[i], confirm, ...o });
+  e.sheetOf = () => { const id = e.api.find_('命題分派', e.a1)['建議表ID']; return id ? { ...e.state.files[id], id, xml: JSON.parse(e.state.files[id].getBlob().bytes.slice(2).toString())['xl/worksheets/sheet1.xml'] } : null; };
+  return e;
+}
+const EDITED = { no: '一-2', category: '語句', severity: '建議', original: 'o2', problem: '乙改', suggestion: '=s2' };
+
+test('the teacher sees only what the checker kept, and only after it is sent', () => {
+  const e = reviewed();
+  const leaks = () => JSON.stringify(e.mine()).match(/甲問題|乙問題|乙改|丙問題|丁問題/g) || [];
+  e.decide(0, '保留'); e.decide(1, '修改', EDITED);
+  assert.throws(() => e.api.apiExamAction(e.v1, 'send'), /還有 1 項/);
+  assert.throws(() => e.api.apiExamAction(e.v1, 'finalize'), /還有 1 項/);
+  e.decide(2, '刪除');
+  e.api.apiSaveFinding({ versionId: e.v1, confirm: '修改', no: '', category: '範圍', severity: '參考', problem: '丁問題' });
+  assert.deepStrictEqual(leaks(), []);
+  assert.strictEqual(e.sheetOf(), null);
+  assert.strictEqual(e.api.apiExamAction(e.v1, 'send'), '');
+  assert.deepStrictEqual(leaks(), ['甲問題', '乙改', '丁問題']);
+  assert.strictEqual(e.mine().status, '待教師修正');
+  assert.deepStrictEqual(e.mine().findings[1].category, '語句');
+  assert.ok(!/AI|把握|confidence|review/.test(JSON.stringify(e.mine().findings)));
+  // mail goes to that teacher only, without question content
+  assert.strictEqual(e.state.mails.length, 1);
+  assert.strictEqual(e.state.mails[0][0], T1);
+  assert.ok(!/問題|乙改/.test(e.state.mails[0].join()));
+  assert.match(e.state.mails[0][2], /\/a\/macros\/mail\.lres/);
+  assert.throws(() => e.decide(0, '刪除'), /不能修改建議/);
+});
+
+test('the suggestion sheet is shared view-only with that teacher and keeps one link', () => {
+  const e = reviewed();
+  e.api.apiKeepAll(e.v1); e.api.apiExamAction(e.v1, 'send');
+  const s = e.sheetOf();
+  assert.deepStrictEqual([s.sharing, s.viewers, s.editors, s.mime], ['PRIVATE', ['reader:' + T1], [], 'application/vnd.google-apps.spreadsheet']);
+  assert.ok(/甲問題/.test(s.xml) && /丙問題/.test(s.xml) && !/<f>/.test(s.xml));
+  assert.match(e.mine().reportUrl, new RegExp(s.id));
+  e.as(T1, () => e.api.apiSaveReplies(e.v1, [{ id: e.ids[0], reply: '不修正', reason: '理由<甲>&' }]));
+  assert.strictEqual(e.sheetOf().id, s.id);
+  assert.match(e.sheetOf().xml, /理由&lt;甲&gt;&amp;/);
+  const f = reviewed();
+  f.state.shareFails = true;
+  f.api.apiKeepAll(f.v1);
+  assert.match(f.api.apiExamAction(f.v1, 'send'), /試算表沒有更新.*帳號不存在/);
+  assert.strictEqual(f.mine().status, '待教師修正');
+  assert.strictEqual(f.sheetOf(), null);
+});
+
+test('teachers reply to their own findings only, and must answer all before uploading again', () => {
+  const e = reviewed();
+  const reply = (user, list, v = e.v1) => e.as(user, () => e.api.apiSaveReplies(v, list));
+  const fixed = (i) => ({ id: e.ids[i], reply: '已修正' });
+  assert.throws(() => reply(T1, [fixed(0)]), /目前不能回覆/);
+  e.decide(2, '刪除'); e.api.apiKeepAll(e.v1); e.api.apiExamAction(e.v1, 'send');
+  assert.throws(() => reply(T2, [fixed(0)]), /^Error: 找不到這份考卷$/);
+  assert.throws(() => reply(T1, [fixed(2)]), /重新整理/); // deleted by the checker
+  assert.throws(() => reply(T1, [{ id: e.ids[0], reply: '不修正', reason: ' ' }]), /理由/);
+  reply(T1, [fixed(0)]);
+  assert.throws(() => e.upload(T1, e.a1), /還有 1 項/);
+  assert.throws(() => e.api.apiRerun('考卷', e.v1), /收回/);
+  e.state.mails.length = 0;
+  reply(T1, [{ id: e.ids[1], reply: '不修正', reason: '課本就是這樣寫' }]);
+  assert.strictEqual(e.state.mails.length, 0); // one was fixed, so a new version will follow
+  reply(T1, [{ id: e.ids[0], reply: '不修正', reason: '同上' }]);
+  assert.deepStrictEqual(e.state.mails.map((m) => m[0]), [OWNER]);
+  assert.strictEqual(e.upload(T1, e.a1).no, 2);
+});
+
+test('the new version is compared with the last sent suggestions', () => {
+  const e = reviewed();
+  e.api.apiKeepAll(e.v1); e.api.apiExamAction(e.v1, 'send');
+  e.as(T1, () => e.api.apiSaveReplies(e.v1, [{ id: e.ids[0], reply: '已修正' }, { id: e.ids[1], reply: '已修正' }, { id: e.ids[2], reply: '不修正', reason: '保持原樣' }]));
+  const item = (id, result, coveredBy = 0) => ({ id, seen: 's', result, note: 'n' + id, coveredBy });
+  e.state.ai = goodAi({ findings: [typo('一-3', '新發現')], items: [item(1, '已改善'), item(2, '未改善'), item(3, '未改善', 1)] });
+  const v2 = e.upload(T1, e.a1).versionId;
+  assert.deepStrictEqual(e.mine().findings, []);
+  e.api.runQueue();
+  const r = e.plain(e.api.apiResult(v2));
+  assert.deepStrictEqual(r.previous.findings.map((f) => f.followUp), ['已改善：n1', '未改善：n2', '未改善：n3']);
+  assert.deepStrictEqual(r.findings.map((f) => [f.no, f.confirm, f.problem]), [['一-3', '待確認', '新發現'], ['一-2', '待確認', '上一版的建議沒有改善：乙問題']]);
+  assert.match(r.findings[0].review, /不修正：保持原樣/);
+  assert.ok(!/新發現|沒有改善/.test(JSON.stringify(e.mine())));
+  r.findings.forEach((f) => e.api.apiSaveFinding({ versionId: v2, id: f.id, confirm: '刪除' }));
+  assert.throws(() => e.api.apiExamAction(v2, 'send'), /直接定稿/);
+  e.api.apiExamAction(v2, 'finalize');
+  assert.strictEqual(e.mine().status, '已定稿');
+  assert.strictEqual(e.mine().canUpload, false);
+  assert.throws(() => e.upload(T1, e.a1), /已定稿/);
+  assert.throws(() => e.api.apiExamAction(v2, 'send'), /不能送給教師/);
+  assert.match(e.sheetOf().xml, /第 1 版.*已改善：n1/);
+  e.api.apiExamAction(v2, 'recall');
+  assert.strictEqual(e.mine().status, '待檢查者確認');
+  assert.throws(() => e.api.apiExamAction(e.v1, 'send'), /已被新版取代/);
+});
+
+test('recalling hides the suggestions again, and an opinion the AI dropped can be used', () => {
+  const e = reviewed();
+  e.api.apiKeepAll(e.v1); e.api.apiExamAction(e.v1, 'send');
+  e.api.apiExamAction(e.v1, 'recall');
+  assert.deepStrictEqual(e.mine().findings, []);
+  assert.ok(!/甲問題/.test(e.sheetOf().xml));
+  const f = setup();
+  f.state.ai = goodAi({ findings: [typo('一-1', '甲')], reviews: [{ id: 1, verdict: '不成立', reason: 'x' }] });
+  f.api.apiUploadTextbook({ assignmentId: f.a1, file: pdf('book.pdf') });
+  const { versionId } = f.upload(T1, f.a1); f.api.runQueue();
+  const id = f.plain(f.api.apiResult(versionId)).rejected[0].id;
+  f.api.apiSaveFinding({ versionId, id, confirm: '保留' });
+  assert.deepStrictEqual(f.plain(f.api.apiResult(versionId)).findings.map((x) => [x.id, x.confirm]), [[id, '保留']]);
+  assert.throws(() => f.api.apiSaveFinding({ versionId, id: 'F-nope', confirm: '保留' }), /找不到這項建議/);
+});
+
+test('report text cannot break the spreadsheet file', () => {
+  const e = makeEnv();
+  assert.strictEqual(e.api.xmlText_('a\u0001<b>&"\ud83d\ude00\ud83d'), 'a&lt;b&gt;&amp;&quot;\ud83d\ude00');
 });
 
 // ---------- 計算 ----------

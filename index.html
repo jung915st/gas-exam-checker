@@ -38,6 +38,11 @@
     .self label { margin-right:14px; font-size:.92rem; }
     .tabs { display:flex; gap:6px; flex-wrap:wrap; margin-bottom:12px; }
     .orig { background:#f4f6f8; border-radius:4px; padding:2px 6px; }
+    .item { border-top:1px solid var(--c-line); padding:10px 0; }
+    .item label { margin-right:14px; }
+    .item input[type=text] { width:100%; margin-top:6px; }
+    .gone { opacity:.55; }
+    td textarea { min-height:60px; }
     ul.plain { list-style:none; padding:0; margin:6px 0; } ul.plain li { padding:3px 0; }
     [v-cloak] { display:none; }
   </style>
@@ -70,7 +75,25 @@
           <button class="small" @click="download(v)" :disabled="busy">下載</button>
         </li>
       </ul>
-      <button v-if="a.canUpload && uploadFor !== a.id" class="primary" @click="uploadFor = a.id" :disabled="busy">{{ a.versions.length ? '上傳修正版' : '上傳考卷' }}</button>
+      <template v-if="a.findings.length">
+        <h2 style="margin-top:14px">修改建議（{{ a.findings.length }} 項）</h2>
+        <div class="hint" v-if="a.status === '待教師修正'">請逐項選「已修正」或「不修正」，按「儲存回覆」，再上傳修正版。全部都不修正時不用上傳新版。</div>
+        <div class="item" v-for="f in a.findings" :key="f.id">
+          <span :class="['tag', severityClass(f.severity)]">{{ f.severity }}</span> <b>{{ f.no || '整份' }}</b>　{{ f.category }}
+          <finding-text :f="f"></finding-text>
+          <template v-if="a.status === '待教師修正' && replies[f.id]">
+            <label><input type="radio" :name="f.id" value="已修正" v-model="replies[f.id].reply"> 已修正</label>
+            <label><input type="radio" :name="f.id" value="不修正" v-model="replies[f.id].reply"> 不修正</label>
+            <input v-if="replies[f.id].reply === '不修正'" type="text" v-model.trim="replies[f.id].reason" maxlength="1000" placeholder="請寫不修正的理由" :aria-label="(f.no || '整份') + ' 不修正的理由'">
+          </template>
+          <div v-else-if="f.reply">回覆：{{ f.reply }}<span v-if="f.reason">，{{ f.reason }}</span></div>
+        </div>
+      </template>
+      <div class="row">
+        <button v-if="a.status === '待教師修正'" :class="{ primary: !answered(a) || unsaved(a) }" @click="saveReplies(a)" :disabled="busy || !unsaved(a)">儲存回覆</button>
+        <button v-if="a.canUpload && uploadFor !== a.id" :class="{ primary: a.status !== '待教師修正' || (answered(a) && !unsaved(a)) }" @click="uploadFor = a.id" :disabled="busy || !answered(a) || unsaved(a)">{{ a.versions.length ? '上傳修正版' : '上傳考卷' }}</button>
+        <a v-if="a.reportUrl" :href="a.reportUrl" target="_blank" rel="noopener">開啟修改建議試算表</a>
+      </div>
       <form v-if="uploadFor === a.id" @submit.prevent="uploadExam($event)">
         <input type="hidden" name="assignmentId" :value="a.id">
         <label class="f">考卷檔案（PDF 或 docx，20 MB 以內）<input type="file" name="file" accept=".pdf,.docx" required></label>
@@ -158,7 +181,7 @@
               <td><button class="small" @click="editAssignment(a)" :disabled="busy">編輯</button>
                 <template v-if="a.versions.length">
                   <button class="small primary" @click="openResult(a.versions[0].id)" :disabled="busy || a.status === '檢查中'">看結果</button>
-                  <button class="small" @click="recheck(a.versions[0])" :disabled="busy">{{ busy && recheckId === a.versions[0].id ? (examProgress || '處理中…') : '重新檢查' }}</button>
+                  <button class="small" v-if="['待教師修正', '已定稿'].indexOf(a.status) < 0" @click="recheck(a.versions[0])" :disabled="busy">{{ busy && recheckId === a.versions[0].id ? (examProgress || '處理中…') : confirmDelete === a.versions[0].id ? '確認結果會清除，確定？' : '重新檢查' }}</button>
                 </template></td>
             </tr>
           </tbody>
@@ -170,8 +193,17 @@
   <!-- 檢查結果 -->
   <template v-if="view === 'result' && result">
     <div class="card">
-      <div class="row"><h2>{{ result.grade }}年級{{ result.subject }}　第 {{ result.no }} 版</h2><button class="push" @click="view = 'admin'">返回</button></div>
-      <div class="hint">以下由 AI 與系統產生，可能有誤判，請對照原考卷確認。出題教師目前看不到這些內容。</div>
+      <div class="row"><h2>{{ result.grade }}年級{{ result.subject }}　第 {{ result.no }} 版</h2>
+        <span :class="['tag', statusClass(result.status)]" style="margin-bottom:12px">{{ result.status }}</span><button class="push" @click="closeResult">返回</button></div>
+      <div class="hint" v-if="reviewing">以下由 AI 與系統產生，可能有誤判，請對照原考卷，逐項選「保留」「修改」或「刪除」。按「送給教師」以前，命題教師看不到這些內容；刪除的項目不會給教師看。</div>
+      <div class="hint" v-else-if="result.status === '待教師修正'">已送給命題教師，等待回覆與修正版。</div>
+      <div class="row" style="margin-top:12px">
+        <button v-if="reviewing && pending" @click="keepAll" :disabled="busy">其餘 {{ pending }} 項全部保留</button>
+        <button v-if="reviewing" :class="{ primary: kept }" @click="act('send')" :disabled="busy || !!pending || !kept">{{ confirmAct === 'send' ? '確定送給教師？' : '送給教師（' + kept + ' 項）' }}</button>
+        <button v-if="reviewing || result.status === '待教師修正'" :class="{ primary: reviewing && !kept && !pending }" @click="act('finalize')" :disabled="busy || (reviewing && !!pending)">{{ confirmAct === 'finalize' ? '確定定稿？教師不能再上傳' : '定稿' }}</button>
+        <button v-if="result.status === '待教師修正' || result.status === '已定稿'" @click="act('recall')" :disabled="busy">{{ confirmAct === 'recall' ? '確定？教師會暫時看不到建議' : result.status === '已定稿' ? '解除定稿' : '收回' }}</button>
+        <a v-if="result.reportUrl" :href="result.reportUrl" target="_blank" rel="noopener">開啟修改建議試算表</a>
+      </div>
       <div class="tabs" style="margin-top:12px">
         <button v-for="t in resultTabs" :key="t.id" :class="{ on: tab === t.id }" @click="tab = t.id">{{ t.name }}</button>
       </div>
@@ -179,19 +211,42 @@
       <div v-if="tab === 'findings'" class="scroll">
         <div v-if="!result.findings.length">沒有找到需要修改的地方。</div>
         <table v-else>
-          <thead><tr><th>重要性</th><th>題號</th><th>類別</th><th>問題與建議</th><th>把握</th></tr></thead>
-          <tbody><tr v-for="f in result.findings" :key="f.id">
-            <td><span :class="['tag', f.severity === '必改' ? 'err' : f.severity === '建議' ? 'warn' : '']">{{ f.severity }}</span></td>
+          <thead><tr><th>重要性</th><th>題號</th><th>類別</th><th>問題與建議</th><th>確認</th></tr></thead>
+          <tbody><template v-for="f in result.findings" :key="f.id">
+          <tr v-if="edit && edit.id === f.id"><td colspan="5"><finding-form :f="edit" :boot="boot" :busy="busy" @save="saveEdit" @cancel="edit = null"></finding-form></td></tr>
+          <tr v-else :class="{ gone: f.confirm === '刪除' }">
+            <td><span :class="['tag', severityClass(f.severity)]">{{ f.severity }}</span><div class="hint">把握{{ f.confidence }}</div></td>
             <td>{{ f.no || '—' }}</td><td>{{ f.category }}</td>
-            <td><div v-if="f.original">原文：<span class="orig">{{ f.original }}</span></div><div>{{ f.problem }}</div>
-              <div v-if="f.suggestion"><b>建議：</b>{{ f.suggestion }}</div><div class="hint" v-if="f.evidence">{{ f.evidence }}</div></td>
-            <td>{{ f.confidence }}</td>
-          </tr></tbody>
+            <td><finding-text :f="f"></finding-text><div class="hint" v-if="f.review">AI 複核：{{ f.review }}</div>
+              <div v-if="f.reply"><b>教師回覆：</b>{{ f.reply }}<span v-if="f.reason">，{{ f.reason }}</span></div></td>
+            <td><span :class="['tag', f.confirm === '待確認' ? 'info' : f.confirm === '刪除' ? '' : 'ok']">{{ f.confirm }}</span>
+              <div v-if="reviewing" style="margin-top:4px">
+                <button class="small" v-if="f.confirm === '待確認' || f.confirm === '刪除'" @click="decide(f, '保留')" :disabled="busy">保留</button>
+                <button class="small" @click="edit = { ...f }" :disabled="busy">修改</button>
+                <button class="small" v-if="f.confirm !== '刪除'" @click="decide(f, '刪除')" :disabled="busy">刪除</button>
+              </div></td>
+          </tr></template></tbody>
         </table>
+        <div v-if="reviewing" style="margin-top:12px">
+          <finding-form v-if="edit && !edit.id" :f="edit" :boot="boot" :busy="busy" @save="saveEdit" @cancel="edit = null"></finding-form>
+          <button v-else @click="edit = { id: '', no: '', category: '語句', severity: '建議', original: '', problem: '', suggestion: '' }" :disabled="busy">新增建議</button>
+        </div>
         <details v-if="result.rejected.length" style="margin-top:12px">
           <summary>AI 複核後排除的意見（{{ result.rejected.length }}）</summary>
-          <div v-for="f in result.rejected" :key="f.id" style="margin-top:8px">{{ f.no || '整份' }}：{{ f.problem }}<div class="hint">排除理由：{{ f.why }}</div></div>
+          <div v-for="f in result.rejected" :key="f.id" style="margin-top:8px">{{ f.no || '整份' }}：{{ f.problem }}<div class="hint">排除理由：{{ f.why }}</div>
+            <button v-if="reviewing" class="small" @click="decide(f, '保留')" :disabled="busy">仍要採用</button></div>
         </details>
+      </div>
+
+      <div v-if="tab === 'previous'" class="scroll">
+        <table>
+          <thead><tr><th>題號</th><th>第 {{ result.previous.no }} 版的建議</th><th>教師回覆</th><th>複查結果</th></tr></thead>
+          <tbody><tr v-for="f in result.previous.findings" :key="f.id">
+            <td>{{ f.no || '—' }}</td><td><finding-text :f="f"></finding-text></td>
+            <td>{{ f.reply || '沒有回覆' }}<div class="hint">{{ f.reason }}</div></td>
+            <td><span :class="['tag', /^已改善/.test(f.followUp) ? 'ok' : /^未改善/.test(f.followUp) ? 'err' : 'warn']">{{ f.followUp.split('：')[0] || '未複查' }}</span><div class="hint">{{ f.followUp.split('：').slice(1).join('：') }}</div></td>
+          </tr></tbody>
+        </table>
       </div>
 
       <div v-if="tab === 'blueprint'" class="scroll">
@@ -321,11 +376,32 @@ async function examPages(pdf, onProgress) {
   } finally { await doc.loadingTask.destroy(); }
 }
 
+const FindingText = {
+  props: ['f'],
+  template: `<div><div v-if="f.original">原文：<span class="orig">{{ f.original }}</span></div><div>{{ f.problem }}</div>
+    <div v-if="f.suggestion"><b>建議：</b>{{ f.suggestion }}</div><div class="hint" v-if="f.evidence">{{ f.evidence }}</div></div>`,
+};
+const FindingForm = {
+  props: ['f', 'boot', 'busy'], emits: ['save', 'cancel'],
+  template: `<form @submit.prevent="$emit('save')">
+    <div class="row">
+      <label class="f">題號<input v-model.trim="f.no" size="8" placeholder="一-3"></label>
+      <label class="f">類別<select v-model="f.category"><option v-for="c in boot.categories" :key="c">{{ c }}</option></select></label>
+      <label class="f">重要性<select v-model="f.severity"><option v-for="s in boot.severities" :key="s">{{ s }}</option></select></label>
+    </div>
+    <label class="f">原文<textarea v-model.trim="f.original" maxlength="2000"></textarea></label>
+    <label class="f">問題說明<textarea v-model.trim="f.problem" maxlength="2000" required></textarea></label>
+    <label class="f">建議改法<textarea v-model.trim="f.suggestion" maxlength="2000"></textarea></label>
+    <div class="row" style="margin-top:8px"><button class="small primary" type="submit" :disabled="busy">儲存</button><button class="small" type="button" @click="$emit('cancel')" :disabled="busy">取消</button></div>
+  </form>`,
+};
+
 Vue.createApp({
+  components: { FindingText, FindingForm },
   data: () => ({
     boot: null, msg: null, busy: false, view: 'teacher', uploadFor: '',
     sessionId: '', session: null, newSession: '', form: null, bookFor: '', confirmDelete: '', book: { pages: 0, from: 1, to: 1, progress: '' },
-    result: null, tab: 'findings', examProgress: '', recheckId: '',
+    result: null, tab: 'findings', examProgress: '', recheckId: '', edit: null, confirmAct: '', replies: {},
   }),
   computed: {
     resultTabs() {
@@ -333,8 +409,12 @@ Vue.createApp({
       return [
         { id: 'findings', name: `修改建議（${r.findings.length}）` }, { id: 'blueprint', name: '雙向細目表' },
         { id: 'questions', name: `逐題分析（${r.questions.length}）` }, { id: 'checklist', name: '檢核表' },
+        ...(r.previous ? [{ id: 'previous', name: `上一版的建議（${r.previous.findings.length}）` }] : []),
       ];
     },
+    reviewing() { return this.result.status === '待檢查者確認'; },
+    pending() { return this.result.findings.filter((f) => f.confirm === '待確認').length; },
+    kept() { return this.result.findings.filter((f) => f.confirm === '保留' || f.confirm === '修改').length; },
   },
   async mounted() {
     await this.run(async () => {
@@ -347,14 +427,31 @@ Vue.createApp({
   methods: {
     async run(fn, okText) {
       this.busy = true; this.msg = null;
-      try { await fn(); if (okText) this.msg = { type: 'ok', text: okText }; return true; }
+      try { await fn(); const text = typeof okText === 'function' ? okText() : okText; if (text) this.msg = { type: 'ok', text }; return true; }
       catch (e) { this.msg = { type: 'err', text: String(e.message || e).replace(/^Error:\s*/, '') }; return false; }
       finally { this.busy = false; }
     },
-    async reloadBoot() { this.boot = await call('apiBoot'); },
+    async reloadBoot() {
+      this.boot = await call('apiBoot');
+      const all = this.boot.mine.flatMap((a) => a.findings);
+      this.replies = Object.fromEntries(all.map((f) => [f.id, { reply: f.reply, reason: f.reason }]));
+    },
+    severityClass(s) { return { 必改: 'err', 建議: 'warn' }[s] || ''; },
+    answered(a) { return a.status !== '待教師修正' || a.findings.every((f) => f.reply); },
+    changed(a) { return a.findings.filter((f) => { const r = this.replies[f.id]; return r.reply && (r.reply !== f.reply || (r.reply === '不修正' && r.reason !== f.reason)); }); },
+    unsaved(a) { return a.status === '待教師修正' && this.changed(a).length > 0; },
+    saveReplies(a) {
+      return this.run(async () => {
+        const list = this.changed(a).map((f) => ({ id: f.id, reply: this.replies[f.id].reply, reason: this.replies[f.id].reply === '不修正' ? this.replies[f.id].reason : '' }));
+        const { declined } = await call('apiSaveReplies', a.versions[0].id, list);
+        await this.reloadBoot();
+        const left = this.boot.mine.find((x) => x.id === a.id).findings.filter((f) => !f.reply).length;
+        this.done = declined ? '已儲存並通知檢查者，不用上傳新版。' : left ? `已儲存，還有 ${left} 項沒有回覆。` : '已儲存回覆，請上傳修正版。';
+      }, () => this.done);
+    },
     async fetchSession() { this.session = await call('apiSession', this.sessionId); },
     loadSession() { this.form = null; return this.run(() => this.fetchSession()); },
-    statusClass(s) { return { 待上傳: '', 檢查中: 'info', 待檢查者確認: 'warn', 檢查失敗: 'err', 已定稿: 'ok' }[s] || ''; },
+    statusClass(s) { return { 待上傳: '', 檢查中: 'info', 待檢查者確認: 'warn', 待教師修正: 'info', 檢查失敗: 'err', 已定稿: 'ok' }[s] || ''; },
     uploadExam(ev) {
       const form = ev.target;
       return this.run(async () => {
@@ -376,6 +473,8 @@ Vue.createApp({
       } finally { this.examProgress = ''; }
     },
     recheck(v) {
+      if (v.confirmed && this.confirmDelete !== v.id) { this.confirmDelete = v.id; return null; }
+      this.confirmDelete = '';
       this.recheckId = v.id;
       return this.run(async () => {
         if (v.hasPages) await call('apiRerun', '考卷', v.id);
@@ -457,8 +556,35 @@ Vue.createApp({
     rerun(kind, id) {
       return this.run(async () => { await call('apiRerun', kind, id); await this.fetchSession(); }, '已排入重新檢查。');
     },
+    async fetchResult(id) { this.edit = null; this.confirmAct = ''; this.result = await call('apiResult', id); },
     openResult(id) {
-      return this.run(async () => { this.result = await call('apiResult', id); this.tab = 'findings'; this.view = 'result'; });
+      return this.run(async () => { await this.fetchResult(id); this.tab = 'findings'; this.view = 'result'; });
+    },
+    closeResult() { this.view = 'admin'; return this.loadSession(); },
+    decide(f, confirm) {
+      return this.run(async () => {
+        await call('apiSaveFinding', { versionId: this.result.versionId, id: f.id, confirm });
+        if (f.confirm) f.confirm = confirm; else await this.fetchResult(this.result.versionId);
+      });
+    },
+    saveEdit() {
+      const { id, no, category, severity, original, problem, suggestion } = this.edit;
+      return this.run(async () => {
+        await call('apiSaveFinding', { versionId: this.result.versionId, id, confirm: '修改', no, category, severity, original, problem, suggestion });
+        await this.fetchResult(this.result.versionId);
+      });
+    },
+    keepAll() {
+      return this.run(async () => { await call('apiKeepAll', this.result.versionId); await this.fetchResult(this.result.versionId); });
+    },
+    act(action) {
+      if (this.confirmAct !== action) { this.confirmAct = action; return null; }
+      const ok = { send: '已送給命題教師，並寄出通知信。', finalize: '已定稿，並通知命題教師。', recall: '已回到待確認。' }[action];
+      return this.run(async () => {
+        const warning = await call('apiExamAction', this.result.versionId, action);
+        await this.fetchResult(this.result.versionId);
+        this.done = warning ? '狀態已更新，但是' + warning : ok;
+      }, () => this.done);
     },
   },
 }).mount('#app');

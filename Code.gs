@@ -51,6 +51,7 @@ function apiBoot() {
   const mine = rows_(SHEET.ASSIGNMENTS).filter(function (a) { return normalizeAccount_(a['命題教師帳號']) === email; });
   return {
     version: APP_VERSION, email: email, admin: admin, grades: GRADES, subjects: Object.keys(SUBJECTS), ratings: RATINGS.slice(0, 3),
+    severities: SEVERITIES, categories: ['範圍'].concat(FINDING_CATEGORIES),
     selfItems: CHECKLIST.filter(function (c) { return c.by === 'self'; }).map(function (c) { return { id: c.id, text: c.text }; }),
     sessions: admin ? sessions.map(function (s) { return { id: s['場次ID'], name: s['名稱'], open: s['狀態'] === '開放' }; }).reverse() : [],
     mine: mine.map(function (a) {
@@ -71,8 +72,10 @@ function assignmentView_(a, session, admin) {
     id: a['分派ID'], grade: a['年級'], subject: a['科目'], due: a['截止日'],
     status: !admin && a['狀態'] === STATUS.FAILED ? STATUS.CHECKING : a['狀態'],
     sessionName: session ? session['名稱'] : '', canUpload: !!session && session['狀態'] === '開放' && a['狀態'] !== STATUS.FINAL,
-    units: unitsOf_(a['分派ID']), versions: versions,
+    units: unitsOf_(a['分派ID']), versions: versions, reportUrl: reportUrl_(a),
   };
+  // 檢查者送出或定稿後，教師才看得到這一版的建議
+  if (!admin) view.findings = [STATUS.FIXING, STATUS.FINAL].indexOf(a['狀態']) >= 0 && versions.length ? sentFindings_(versions[0].id).map(findingView_) : [];
   if (admin) { view.teacher = a['命題教師帳號']; view.teacherName = a['教師姓名']; }
   return view;
 }
@@ -124,6 +127,11 @@ function assertUploadable_(a) {
   const session = find_(SHEET.SESSIONS, a['場次ID']);
   if (!session || session['狀態'] !== '開放') throw new Error('這次評量已關閉，不能上傳');
   if (a['狀態'] === STATUS.FINAL) throw new Error('這份考卷已定稿，不能再上傳');
+  if (a['狀態'] === STATUS.FIXING) {
+    const cur = where_(SHEET.VERSIONS, '分派ID', a['分派ID']).pop();
+    const open = sentFindings_(cur['版本ID']).filter(function (f) { return !f['教師回覆']; }).length;
+    if (open) throw new Error('還有 ' + open + ' 項建議沒有回覆，請先逐項回覆並儲存，再上傳修正版');
+  }
   if (!unitsOf_(a['分派ID']).length) throw new Error('檢查者還沒有設定評量範圍，請稍後再上傳');
 }
 
@@ -144,6 +152,7 @@ function requireCurrentVersion_(versionId, email) {
   requireAssignment_(v['分派ID'], email);
   if (v['狀態'] === STATUS.SUPERSEDED) throw new Error('只能檢查最新一版考卷');
   if (v['狀態'] === STATUS.FINAL) throw new Error('這份考卷已定稿');
+  if (v['狀態'] === STATUS.FIXING) throw new Error('建議已送給教師，要重新檢查請先按「收回」');
   if (v['頁面影像ID'] && !isAdmin_(email)) throw new Error('這份考卷已經開始檢查');
   return v;
 }
@@ -205,6 +214,7 @@ function apiSession(sessionId) {
   if (!s) throw new Error('找不到這次評量');
   const jobs = rows_(SHEET.JOBS);
   const books = rows_(SHEET.TEXTBOOKS);
+  const findings = rows_(SHEET.FINDINGS).filter(isSent_);
   return {
     id: s['場次ID'], name: s['名稱'], open: s['狀態'] === '開放',
     monthCost: Math.round(monthCost_() * 100) / 100, costCap: settingNumber_('每月費用上限USD'),
@@ -217,6 +227,11 @@ function apiSession(sessionId) {
       const cur = view.versions[0];
       const job = cur && jobs.filter(function (j) { return j['對象ID'] === cur.id; }).pop();
       view.step = jobStatus_(job);
+      if (cur) cur.confirmed = findings.some(function (f) { return f['版本ID'] === cur.id; });
+      if (a['狀態'] === STATUS.FIXING) {
+        const sent = findings.filter(function (f) { return f['版本ID'] === cur.id; });
+        view.step = '教師已回覆 ' + sent.filter(function (f) { return f['教師回覆']; }).length + ' / ' + sent.length + ' 項';
+      }
       return view;
     }).sort(function (x, y) {
       return GRADES.indexOf(x.grade) - GRADES.indexOf(y.grade) || Object.keys(SUBJECTS).indexOf(x.subject) - Object.keys(SUBJECTS).indexOf(y.subject);
@@ -313,21 +328,20 @@ function apiResult(versionId) {
   if (!v) throw new Error('找不到這份考卷');
   const a = requireAssignment_(v['分派ID'], email);
   const questions = questionsOf_(v['版本ID']);
-  const order = { 必改: 0, 建議: 1, 參考: 2 };
+  const prev = previousSent_(v);
   const all = where_(SHEET.FINDINGS, '版本ID', v['版本ID']);
   return {
     versionId: v['版本ID'], no: Number(v['版次']), grade: a['年級'], subject: a['科目'], status: v['狀態'], note: v['說明'],
+    reportUrl: reportUrl_(a),
+    previous: prev ? { no: Number(prev['版次']), findings: sentFindings_(prev['版本ID']).map(findingView_) } : null,
     questions: questions,
     blueprint: blueprint_(unitsOf_(a['分派ID']), questions, SUBJECTS[a['科目']], settingNumber_('配分差距門檻')),
     rejected: all.filter(isRejected_).map(function (f) {
       return { id: f['建議ID'], no: f['題號'], problem: f['問題說明'], why: f['AI複核'].replace(/^不成立：/, '') };
     }),
     findings: all.filter(function (f) { return !isRejected_(f); }).map(function (f) {
-      return {
-        id: f['建議ID'], no: f['題號'], category: f['類別'], severity: f['重要性'], original: f['原文'], problem: f['問題說明'],
-        suggestion: f['建議改法'], evidence: f['教材依據'], confidence: f['把握程度'],
-      };
-    }).sort(function (x, y) { return order[x.severity] - order[y.severity]; }),
+      return Object.assign(findingView_(f), { confidence: f['把握程度'], confirm: f['檢查者確認'], review: f['AI複核'] });
+    }).sort(function (x, y) { return SEVERITIES.indexOf(x.severity) - SEVERITIES.indexOf(y.severity); }),
     checklist: where_(SHEET.CHECKLIST, '版本ID', v['版本ID']).map(function (c) {
       return { id: Number(c['項次']), text: c['項目'], result: c['結果'], note: c['說明'], by: c['檢查方式'] };
     }).sort(function (x, y) { return x.id - y.id; }),
@@ -370,7 +384,7 @@ function menuCheck() {
   SpreadsheetApp.getUi().alert([
     '版本：' + APP_VERSION,
     'Gemini API 金鑰：' + (props.getProperty('GEMINI_API_KEY') ? '已設定' : '✗ 尚未設定'),
-    'AI 模型：' + setting_('AI模型'),
+    'AI 模型：' + setting_('AI模型') + (secondModel_() ? '，第二模型：' + secondModel_() : ''),
     '本月估計費用：US$' + monthCost_().toFixed(2) + ' / ' + setting_('每月費用上限USD'),
     '試算表：' + (isPrivate_(ssFile) ? '私人' : '✗ 已分享給其他人，他們看得到題目與建議'),
     '檔案資料夾：' + (isPrivate_(rootFolder_()) ? '私人' : '✗ 已分享給其他人，請取消分享'),

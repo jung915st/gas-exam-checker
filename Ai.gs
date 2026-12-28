@@ -27,7 +27,7 @@ function extractSchema_(units, levels) {
 }
 function findingsSchema_() {
   return arr_(obj_({
-    no: STR, category: enum_(FINDING_CATEGORIES), severity: enum_(['必改', '建議', '參考']),
+    no: STR, category: enum_(FINDING_CATEGORIES), severity: enum_(SEVERITIES),
     original: STR, problem: STR, suggestion: STR, confidence: enum_(['高', '中', '低']),
   }));
 }
@@ -41,10 +41,18 @@ function solveSchema_() {
   })) });
 }
 function reviewSchema_() {
-  return obj_({ reviews: arr_(obj_({ id: { type: 'integer' }, recheck: STR, verdict: enum_(['成立', '不成立', '不確定']), reason: STR })) });
+  return obj_({ reviews: arr_(obj_({
+    id: { type: 'integer' }, recheck: STR, verdict: enum_(['成立', '不成立', '不確定']), reason: STR, duplicateOf: { type: 'integer' },
+  })) });
+}
+function followUpSchema_() {
+  return obj_({ items: arr_(obj_({
+    id: { type: 'integer' }, seen: STR, result: enum_(['已改善', '未改善', '無法判斷']), note: STR, coveredBy: { type: 'integer' },
+  })) });
 }
 function layoutSchema_() {
   return obj_({
+    breaks: arr_(obj_({ page: { type: 'integer' }, columnEnd: STR, nextColumnStart: STR, sameQuestion: { type: 'boolean' }, no: STR })),
     checklist: arr_(obj_({ id: { type: 'integer' }, result: enum_(RATINGS), note: STR })),
     findings: findingsSchema_(),
   });
@@ -138,9 +146,25 @@ function reviewPrompt_(a, session, findings) {
     '- 成立＝影像上確實有這段原文，而且問題確實存在；不成立＝看錯字、看錯圖、算錯、把題目故意設計的錯誤當成錯誤，或根本沒有這個問題；不確定＝影像看不清楚或見仁見智。',
     '- 標頭的意見只看影像上有沒有這些內容，缺少就是成立，不要因為是出版社或通用試卷而放寬。' + headerRule_(a, session),
     '- reason 用一句話說明判斷理由。',
+    '- duplicateOf：和前面某一條講的是同一題的同一個問題時，填那一條的編號，否則填 0。同一題的不同問題不算重複。',
     '', '## 意見', findings.map(function (f, i) {
       return [i + 1 + '. 題號 ' + (f['題號'] || '（整份）') + '｜' + f['類別'], '原文：' + f['原文'], '問題：' + f['問題說明'], '建議：' + f['建議改法']].join('\n');
     }).join('\n\n'),
+  ].join('\n');
+}
+
+/** 複查新版：previous 是上一版送給教師的建議，current 是這一版新產生的建議 */
+function followUpPrompt_(a, previous, current) {
+  const line = function (f, i) {
+    return [i + 1 + '. 題號 ' + (f['題號'] || '（整份）') + '｜' + f['類別'], '原文：' + f['原文'], '問題：' + f['問題說明'], '建議：' + f['建議改法']].join('\n');
+  };
+  return [COMMON_RULES, EXAM_RULES, '',
+    '附件是 ' + a['年級'] + '年級' + a['科目'] + '定期評量考卷的修正版。下面是上一版考卷的修改建議，請逐條確認這一版是否已經改善。',
+    '- 題號可能因為修改而移動，請用題目內容尋找。先把這一版看到的內容寫在 seen，再判斷 result。',
+    '- 已改善＝問題已經不存在（改法和建議不同也可以，題目刪除也算）；未改善＝同樣的問題還在；無法判斷＝影像看不清楚或無法從考卷得知。',
+    '- note 用一句話說明。coveredBy：這一條和「這一版的新建議」中某一條是同一個問題時填那一條的編號，否則填 0。',
+    '', '## 上一版的建議', previous.map(line).join('\n\n'),
+    '', '## 這一版的新建議', current.length ? current.map(line).join('\n\n') : '（沒有）',
   ].join('\n');
 }
 
@@ -149,7 +173,8 @@ function layoutPrompt_(a, session, bp, stats) {
   return [COMMON_RULES, EXAM_RULES, '',
     '附件是考卷，請以審題教師的角度檢查版面並填寫審題檢核表。',
     headerRule_(a, session),
-    '- 同一題跨頁或跨欄由系統另外檢查，不要列在 findings。',
+    '- breaks：依閱讀順序，每一個「這一欄結束、接到下一欄或下一頁」的地方都列一筆。columnEnd 抄這一欄最後一行的文字，nextColumnStart 抄下一欄第一行的文字；下一欄開頭如果還是同一小題的題幹、選項或圖，sameQuestion 填 true 並在 no 寫題號，開始新的題目就填 false。直書考卷的上欄和下欄也算兩欄。',
+    '- 同一題跨頁或跨欄只寫在 breaks，不要列在 findings。',
     '- findings 只列版面、標頭與配分標示的問題：圖片不清楚、作答空間不足、字太小、題號跳號、大題沒有標配分、標頭錯誤。沒有問題就回傳空陣列。',
     '- checklist 每一項都要回答。note 用一句話說明；「完全做到」以外的結果要指出題號。',
     stats ? '- 這份考卷由 docx 轉檔，注音、直書與文字方塊可能位移，版面問題的 confidence 最高只能填「中」。docx 統計：主要字級 ' + stats.mainSize + ' pt。' : '',
@@ -203,8 +228,32 @@ function aiKey_(ai) {
 
 /** 設定的模型依序排列；備援模型可以填多個，用逗號、頓號或空白分開 */
 function aiModels_() {
-  const all = [setting_('AI模型')].concat(setting_('備援模型').split(/[\s,，、;；]+/)).map(function (m) { return m.trim(); });
+  const all = [setting_('AI模型')].concat(setting_('備援模型').split(/[\s,，、;；]+/), secondModel_()).map(function (m) { return m.trim(); });
   return all.filter(function (m, i) { return m && all.indexOf(m) === i; });
+}
+
+/** 校對與試做的第二個模型；空字串表示不做第二次 */
+function secondModel_() {
+  const m = setting_('第二模型');
+  return m === '無' || m === setting_('AI模型') ? '' : m;
+}
+
+/**
+ * 這一步的模型順序。第二次檢查先用第二模型，並盡量避開第一次實際用過的模型；
+ * 其他步驟把第二模型排到最後，替它留下額度。
+ */
+function stepOptions_(options, targetId, step) {
+  const second = secondModel_();
+  if (!second) return options;
+  const first = firstPass_(step);
+  const done = first === step ? null : where_(SHEET.USAGE, '對象ID', targetId).filter(function (u) { return u['步驟'] === first; }).pop();
+  const rank = function (o) {
+    if (first === step) return o.model === second ? 1 : 0;
+    return done && o.model === done['模型'] ? 2 : (o.model === second ? 0 : 1);
+  };
+  return options.map(function (o, i) { return { o: o, i: i }; })
+    .sort(function (x, y) { return rank(x.o) - rank(y.o) || x.i - y.i; })
+    .map(function (x) { return x.o; });
 }
 
 /** { key: 可再使用的時間 }，只留還沒到期的 */

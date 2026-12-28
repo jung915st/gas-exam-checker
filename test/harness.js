@@ -84,7 +84,8 @@ function makeEnv() {
     LockService: { getScriptLock: () => ({ waitLock() { assert.ok(!state.locked, 'nested script lock'); state.locked = true; }, releaseLock() { state.locked = false; } }) },
     Session: { getActiveUser: () => ({ getEmail: () => state.user }), getEffectiveUser: () => ({ getEmail: () => OWNER }) },
     Utilities: {
-      newBlob: (d, t) => new Blob(d, t, ''),
+      newBlob: (d, t, n) => new Blob(d, t, n || ''),
+      zip: (blobs, name) => docx(Object.fromEntries(blobs.map((b) => [b.getName(), b.getDataAsString()])), name),
       formatDate: (d, tz) => (tz === 'America/Los_Angeles' ? '12:00:00' : state.clock), getUuid: () => String(++state.seq).padStart(12, '0').padEnd(32, '0'),
       base64Encode: (b) => Buffer.from(b.map((x) => x & 255)).toString('base64'),
       unzip: (b) => Object.entries(JSON.parse(b.bytes.slice(2).toString())).map(([n, c]) => new Blob(c, 'text/xml', n)),
@@ -93,9 +94,22 @@ function makeEnv() {
       Access: { PRIVATE: 'PRIVATE' }, Permission: { EDIT: 'EDIT' }, createFolder: mkFolder,
       getFolderById: (id) => state.files[id], getFileById: (id) => state.files[id],
     },
-    Drive: { Files: { create: (meta, blob) => ({ id: mkFile(blob).id }) } },
+    Drive: {
+      Files: {
+        create(meta, blob) { const f = mkFile(blob); if (meta.name) f.name = meta.name; f.mime = meta.mimeType; f.saves = 1; return { id: f.id }; },
+        update(meta, id, blob) { assert.ok(state.files[id] && !state.files[id].trashed); Object.assign(state.files[id], { getBlob: () => blob.copyBlob() }); state.files[id].saves++; return { id }; },
+      },
+      Permissions: {
+        create(p, id, opt) {
+          assert.strictEqual(opt.sendNotificationEmail, false);
+          if (state.shareFails) throw new Error('帳號不存在');
+          state.files[id].viewers.push(p.role + ':' + p.emailAddress);
+        },
+      },
+    },
     ScriptApp: {
       newTrigger: (fn) => ({ timeBased: () => ({ after: () => ({ create: () => mkTrigger('once:' + fn) }), everyMinutes: () => ({ create: () => mkTrigger('every:' + fn) }) }) }),
+      getService: () => ({ getUrl: () => 'https://script.google.com/macros/s/ID/exec' }),
       getProjectTriggers: () => state.triggers.slice(), deleteTrigger(t) { state.triggers = state.triggers.filter((x) => x !== t); },
     },
     MailApp: { sendEmail: (...a) => state.mails.push(a) },

@@ -7,13 +7,15 @@
  * Checks.gs  不需要 AI 的計算（細目表、配分、原文比對）
  * Ai.gs      Gemini 呼叫、提示詞與輸出格式
  * Queue.gs   背景工作佇列
+ * Review.gs  檢查者確認、教師回覆、送出與定稿
+ * Report.gs  每份考卷的修改建議試算表
  * Code.gs    網頁進入點、權限檢查、試算表選單
  *
  * 注意：名稱結尾沒有底線的函式，任何能開啟網頁的人都能從瀏覽器呼叫，
  * 所以每一個都必須先呼叫 requireUser_()／requireAdmin_()。測試會檢查這件事。
  */
 
-const APP_VERSION = '0.3.3';
+const APP_VERSION = '0.4.0';
 
 const TZ = 'Asia/Taipei';
 const SCHOOL_NAME = '臺中市北區立人國小';
@@ -45,6 +47,8 @@ const MIME = {
   PDF: 'application/pdf',
   DOCX: 'application/vnd.openxmlformats-officedocument.wordprocessingml.document',
   GDOC: 'application/vnd.google-apps.document',
+  XLSX: 'application/vnd.openxmlformats-officedocument.spreadsheetml.sheet',
+  GSHEET: 'application/vnd.google-apps.spreadsheet',
 };
 
 const ROOT_FOLDER_NAME = '定期評量試卷檢查系統（機密）';
@@ -67,11 +71,11 @@ const SHEET = {
 
 const HEADERS = {
   評量場次: ['場次ID', '名稱', '狀態', '建立時間'],
-  命題分派: ['分派ID', '場次ID', '年級', '科目', '命題教師帳號', '教師姓名', '截止日', '狀態'],
+  命題分派: ['分派ID', '場次ID', '年級', '科目', '命題教師帳號', '教師姓名', '截止日', '狀態', '建議表ID'],
   評量範圍: ['分派ID', '順序', '單元名稱', '授課節數'],
   教材清單: ['教材ID', '分派ID', '檔名', '檔案ID', '類型', '上傳時間', '狀態', '說明'],
   教材重點: ['教材ID', '分派ID', '單元名稱', '在範圍內', '學習重點', '關鍵字詞', '頁碼'],
-  考卷版本: ['版本ID', '分派ID', '版次', '檔名', '檔案ID', '類型', 'PDF檔案ID', '上傳者', '上傳時間', '狀態', '說明', '自我檢核', 'docx統計', '頁面影像ID'],
+  考卷版本: ['版本ID', '分派ID', '版次', '檔名', '檔案ID', '類型', 'PDF檔案ID', '上傳者', '上傳時間', '狀態', '說明', '自我檢核', 'docx統計', '頁面影像ID', '送出時間'],
   逐題分析: ['版本ID', '大題', '題號', '題型', '題目摘要', '配分', '單元', '認知層次', '範圍判定', '教材依據', '理由', '刻意出錯題'],
   修改建議: ['建議ID', '版本ID', '題號', '類別', '重要性', '原文', '問題說明', '建議改法', '教材依據', '把握程度', '檢查者確認', '教師回覆', '理由', '複查結果', 'AI複核'],
   檢核表: ['版本ID', '項次', '項目', '結果', '說明', '檢查方式'],
@@ -85,6 +89,7 @@ const HEADERS = {
 const DEFAULT_SETTINGS = [
   ['AI模型', 'gemini-3.6-flash', 'Gemini 模型代碼'],
   ['備援模型', 'gemini-helium, gemini-4-hydrogen, gemini-3.8-flash', 'AI模型忙線或額度用完時依序改用，可填多個並用逗號分開；不想換模型就填和 AI模型 一樣的代碼'],
+  ['第二模型', 'gemini-4-hydrogen', '校對與試做題目會再用這個模型各做一次，減少漏抓；不需要時填「無」'],
   ['忙線時用優先服務', '是', '填「是」時，AI 忙線的重試會輪流改用 Gemini 優先服務（Priority），單價約為 1.8 倍'],
   ['思考程度', 'medium', 'low、medium、high；越高越慢、越貴。整理教材固定用 low'],
   ['每月費用上限USD', '30', '估計費用達到上限就停止呼叫 AI'],
@@ -98,10 +103,16 @@ const STATUS = {
   WAITING: '待上傳',
   CHECKING: '檢查中',
   REVIEW: '待檢查者確認',
+  FIXING: '待教師修正',
   FAILED: '檢查失敗',
   FINAL: '已定稿',
   SUPERSEDED: '已被新版取代',
 };
+
+/** 修改建議的「檢查者確認」；教師只看得到「保留」和「修改」的項目 */
+const CONFIRM = { PENDING: '待確認', KEEP: '保留', EDIT: '修改', DROP: '刪除' };
+const REPLY = { FIXED: '已修正', DECLINED: '不修正' };
+const SEVERITIES = ['必改', '建議', '參考'];
 
 /** 命題／審題檢核表。by：auto=系統計算、ai=AI 初判、self=命題教師自評 */
 const CHECKLIST = [

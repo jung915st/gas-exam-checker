@@ -3,7 +3,9 @@
  * 所以就算執行被中斷，下次也會從同一步繼續。
  */
 
-const EXAM_STEPS = ['拆題與範圍', '錯字與語句', '試做題目', '排版與檢核', '複核建議', '完成'];
+const EXAM_STEPS = ['拆題與範圍', '錯字與語句', '錯字與語句（第二模型）', '試做題目', '試做題目（第二模型）', '排版與檢核', '複核建議', '複查上一版建議', '完成'];
+/** 「（第二模型）」步驟對應的第一次步驟；其他步驟就是自己 */
+function firstPass_(step) { return step.replace('（第二模型）', ''); }
 const TEXTBOOK_STEPS = ['整理教材'];
 const MAX_TRIES = 3;
 /** AI 忙線或逾時：第 n 次失敗後等幾分鐘再試，全部用完才算失敗（合計約 5 小時） */
@@ -129,7 +131,7 @@ function runStep_(job) {
   const id = job['工作ID'];
   const steps = job['種類'] === '教材' ? TEXTBOOK_STEPS : EXAM_STEPS;
   const step = Number(job['步驟']);
-  const options = aiOptions_();
+  const options = stepOptions_(aiOptions_(), job['對象ID'], steps[step]);
   if (!options.length) return withLock_(function () { update_(SHEET.JOBS, id, { 狀態: JOB.WAIT }); });
   // 忙線重試時輪流換模型；整理教材頁數多但不需深入推理，用 low 才不會逾時
   const ai = options[Number(job['嘗試次數']) % options.length];
@@ -208,6 +210,9 @@ function examStep_(versionId, step, ai) {
     return v['類型'] === 'docx' ? docxText_(docxPart_(DriveApp.getFileById(v['檔案ID']).getBlob(), 'word/document.xml')) : '';
   };
 
+  const pass = firstPass_(step);
+  if (pass !== step && !secondModel_()) return function () {};
+
   if (step === '拆題與範圍') {
     const digests = where_(SHEET.DIGESTS, '分派ID', a['分派ID']);
     const out = callGemini_(versionId, step, extractPrompt_(a, units, levels, digests), media(), extractSchema_(units, levels), ai);
@@ -235,7 +240,7 @@ function examStep_(versionId, step, ai) {
     };
   }
 
-  if (step === '錯字與語句') {
+  if (pass === '錯字與語句') {
     const intentional = where_(SHEET.QUESTIONS, '版本ID', versionId)
       .filter(function (q) { return q['刻意出錯題'] === '是'; }).map(function (q) { return q['題號']; });
     const out = callGemini_(versionId, step, languagePrompt_(a, intentional), media(), languageSchema_(), ai);
@@ -243,7 +248,7 @@ function examStep_(versionId, step, ai) {
     return function () { appendFindings_(versionId, found); };
   }
 
-  if (step === '試做題目') {
+  if (pass === '試做題目') {
     const out = callGemini_(versionId, step, solvePrompt_(a, questionsOf_(versionId)), media(), solveSchema_(), ai);
     const found = verifyQuotes_(out.answers.filter(function (x) { return ANSWER_ISSUES[x.issue]; }).map(function (x) {
       return finding_('答案爭議', ANSWER_ISSUES[x.issue], x.issue + '：' + x.problem,
@@ -261,7 +266,8 @@ function examStep_(versionId, step, ai) {
         const r = out.checklist.filter(function (x) { return x.id === c.id; })[0];
         return { 版本ID: versionId, 項次: c.id, 項目: c.text, 結果: r ? r.result : '無法判斷', 說明: r ? r.note : 'AI 沒有回答這一項', 檢查方式: 'AI 初判' };
       }));
-      appendFindings_(versionId, out.findings);
+      const known = where_(SHEET.FINDINGS, '版本ID', versionId).filter(isSplit_).map(function (f) { return f['題號']; });
+      appendFindings_(versionId, out.findings.concat(breakFindings_(out.breaks, known)));
     };
   }
 
@@ -273,7 +279,8 @@ function examStep_(versionId, step, ai) {
     return function () {
       list.forEach(function (f, i) {
         const r = out.reviews.filter(function (x) { return x.id === i + 1; })[0] || { verdict: '不確定', reason: 'AI 沒有回答這一項' };
-        const patch = { AI複核: r.verdict + '：' + r.reason };
+        const same = out.reviews.filter(function (x) { return x.id === r.duplicateOf && x.id < i + 1 && x.verdict !== '不成立'; })[0];
+        const patch = same ? { AI複核: '不成立：和另一項建議重複（' + (list[same.id - 1]['題號'] || '整份') + '）' } : { AI複核: r.verdict + '：' + r.reason };
         if (r.verdict === '不確定') {
           patch['把握程度'] = '低';
           if (f['重要性'] === '必改') patch['重要性'] = '建議';
@@ -283,11 +290,20 @@ function examStep_(versionId, step, ai) {
     };
   }
 
+  if (step === '複查上一版建議') {
+    const prev = previousSent_(v);
+    const old = prev ? sentFindings_(prev['版本ID']) : [];
+    if (!old.length) return function () {};
+    const current = where_(SHEET.FINDINGS, '版本ID', versionId).filter(function (f) { return !isRejected_(f); });
+    const out = callGemini_(versionId, step, followUpPrompt_(a, old, current), media(), followUpSchema_(), ai);
+    return function () { applyFollowUp_(versionId, old, current, out.items); };
+  }
+
   if (step === '完成') {
     return function () {
       reconcileChecklist_(versionId, units);
       setVersionStatus_(versionId, STATUS.REVIEW, '');
-      notifyAdmin_(a);
+      notify_(ownerEmail_(), a, '考卷檢查完成', '的考卷已檢查完成，請到網頁確認建議。');
     };
   }
   throw fatal_('未知的步驟 ' + step);
@@ -306,7 +322,8 @@ function appendFindings_(versionId, list) {
   }));
 }
 
-function isRejected_(f) { return f['AI複核'].indexOf('不成立') === 0; }
+/** AI 複核認為不成立、檢查者也還沒有採用 */
+function isRejected_(f) { return f['檢查者確認'] === CONFIRM.PENDING && f['AI複核'].indexOf('不成立') === 0; }
 
 /** 讓檢核表和建議清單一致：AI 分兩次作答，可能一邊列出錯字、一邊又評為完全做到 */
 function reconcileChecklist_(versionId, units) {
@@ -319,7 +336,7 @@ function reconcileChecklist_(versionId, units) {
       Object.assign(c, { 結果: '無法判斷', 說明: '沒有填授課節數，無法比對教材比例' });
     }
     const hits = found.filter(function (f) {
-      return id === 17 ? /^同一題跨/.test(f['問題說明']) : (CHECKLIST_LINKS[id] || []).indexOf(f['類別']) >= 0;
+      return id === 17 ? isSplit_(f) : (CHECKLIST_LINKS[id] || []).indexOf(f['類別']) >= 0;
     });
     if (hits.length && c['結果'] === '完全做到') {
       Object.assign(c, { 結果: '部分做到', 說明: '有 ' + hits.length + ' 項建議：' + hits.map(function (f) { return f['題號'] || '整份'; }).join('、') });
@@ -349,14 +366,4 @@ function questionsOf_(versionId) {
       level: q['認知層次'], scope: q['範圍判定'], evidence: q['教材依據'], reason: q['理由'], intentionalError: q['刻意出錯題'] === '是',
     };
   });
-}
-
-/** 通知信不含題目內容。寄信失敗不影響檢查結果。 */
-function notifyAdmin_(a) {
-  try {
-    MailApp.sendEmail(ownerEmail_(), '考卷檢查完成：' + a['年級'] + '年級' + a['科目'],
-      a['年級'] + '年級' + a['科目'] + '的考卷已檢查完成，請到「定期評量試卷檢查系統」網頁確認建議。');
-  } catch (e) {
-    console.warn('通知信寄送失敗：' + e.message);
-  }
 }
