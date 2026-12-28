@@ -85,6 +85,10 @@ function apiUploadExam(form) {
   const email = requireUser_();
   const a = requireAssignment_(form.assignmentId, email);
   const type = checkUpload_(form.file, MAX_EXAM_BYTES);
+  if (type === 'docx') {
+    const lost = docxLosses_(docxPart_(form.file, 'word/document.xml'));
+    if (lost.length) throw new Error('這份 docx 含有' + lost.join('和') + '，轉檔時會遺失。請在 Word 按「另存新檔」選 PDF，再上傳 PDF');
+  }
   const self = {};
   CHECKLIST.filter(function (c) { return c.by === 'self'; }).forEach(function (c) {
     const r = form['self' + c.id];

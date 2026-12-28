@@ -101,6 +101,15 @@ function docxText_(xml) {
     .replace(/<[^>]+>/g, ''));
 }
 
+/** Google 轉檔時會遺失的內容；有這些內容的 docx 轉出來會缺分數、注音或圖，不能拿來檢查 */
+function docxLosses_(xml) {
+  const fields = (xml.match(/<w:instrText\b[^>]*>[^<]*<\/w:instrText>/g) || []).map(function (t) { return t.replace(/<[^>]+>/g, ''); }).join('');
+  const out = [];
+  if (/(^|[^a-z])eq\s*\\/i.test(decodeXml_(fields)) || /w:instr="\s*eq\s/i.test(xml) || /<m:oMath[\s>]/.test(xml)) out.push('方程式（分數、線段符號、圈號或注音）');
+  if (/<w:object[\s>]/.test(xml)) out.push('內嵌圖形物件');
+  return out;
+}
+
 function docDefaultSize_(stylesXml) {
   const d = /<w:docDefaults>[\s\S]*?<\/w:docDefaults>/.exec(stylesXml || '');
   const normal = /<w:style\b[^>]*w:default="1"[^>]*w:styleId="[^"]*"[^>]*>[\s\S]*?<\/w:style>/.exec(stylesXml || '');

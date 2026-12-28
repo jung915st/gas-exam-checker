@@ -97,7 +97,7 @@
       <form v-if="uploadFor === a.id" @submit.prevent="uploadExam($event)">
         <input type="hidden" name="assignmentId" :value="a.id">
         <label class="f">考卷檔案（PDF 或 docx，20 MB 以內）<input type="file" name="file" accept=".pdf,.docx" required></label>
-        <div class="hint">建議上傳由 Word 另存的 PDF，版面檢查最準確。送出後請等到出現「已收到考卷」再關閉網頁。</div>
+        <div class="hint">請優先上傳由 Word 另存的 PDF。考卷有分數、注音或圖形時一定要用 PDF，docx 轉檔會遺失這些內容。送出後請等到出現「已收到考卷」再關閉網頁。</div>
         <fieldset class="self" v-for="c in boot.selfItems" :key="c.id">
           <legend>{{ c.text }}</legend>
           <label v-for="r in boot.ratings" :key="r"><input type="radio" :name="'self' + c.id" :value="r" required> {{ r }}</label>

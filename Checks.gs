@@ -96,7 +96,10 @@ function isSplit_(f) { return /^同一題跨/.test(f['問題說明']); }
 
 /** AI 逐一核對欄與欄交界的結果；known 是已經列出跨欄的題號 */
 function breakFindings_(breaks, known) {
-  return (breaks || []).filter(function (b) { return b.sameQuestion && known.indexOf(b.no) < 0; }).map(function (b) {
+  const id = function (no) { return String(no).replace(/[、.．－]/g, '-'); };
+  const seen = known.map(id);
+  // 沒有小題號的是整個大題接續到下一欄，屬於正常排版
+  return (breaks || []).filter(function (b) { return b.sameQuestion && /.-./.test(id(b.no)) && seen.indexOf(id(b.no)) < 0; }).map(function (b) {
     return finding_('排版', '建議', '同一題跨欄或跨頁：第 ' + b.page + ' 頁一欄結束在「' + b.columnEnd + '」，下一欄從「' + b.nextColumnStart + '」接續',
       { no: b.no, original: b.columnEnd, suggestion: '調整版面，讓題目和選項排在同一欄', confidence: '中' });
   });

@@ -439,6 +439,16 @@ test('docx exams are converted, measured, and quotes are verified', () => {
   assert.strictEqual(Buffer.from(e.api.apiExamPdf(versionId), 'base64').slice(0, 4).toString(), '%PDF');
 });
 
+test('docx files whose fractions or drawings would be lost in conversion must be uploaded as PDF', () => {
+  const e = setup();
+  const up = (body) => e.upload(T1, e.a1, docx({ 'word/document.xml': '<w:p><w:r><w:t>題目</w:t></w:r>' + body + '</w:p>', 'word/styles.xml': '' }));
+  const before = Object.keys(e.state.files).length;
+  assert.throws(() => up('<w:r><w:instrText xml:space="preserve"> e</w:instrText></w:r><w:r><w:instrText>q \\f(1,2)</w:instrText></w:r>'), /方程式.*PDF/);
+  assert.throws(() => up('<w:object w:dxaOrig="1"/><m:oMath><m:r/></m:oMath>'), /方程式.*內嵌圖形/);
+  assert.strictEqual(Object.keys(e.state.files).length, before);
+  up('<w:r><w:instrText> PAGE \\* MERGEFORMAT </w:instrText></w:r><w:r><w:instrText> SEQ \\n </w:instrText></w:r>');
+});
+
 test('intentional-error questions are passed to the proofreading step', () => {
   const e = setup();
   e.state.ai = goodAi({ questions: [Q('一-1'), Q('三-2', { intentionalError: true })] });
@@ -479,7 +489,7 @@ test('a question split at a column break is reported from the break list without
   const e = setup();
   const br = (no, sameQuestion) => ({ page: 2, columnEnd: '尾' + no, nextColumnStart: '頭', sameQuestion, no });
   const good = goodAi({ questions: [Q('一-1', { start: '1-1', end: '1-2' }), Q('一-2')] });
-  e.state.ai = (b) => { const r = good(b); if (r.json.checklist) r.json.breaks = [br('一-1', true), br('一-2', true), br('', false)]; return r; };
+  e.state.ai = (b) => { const r = good(b); if (r.json.checklist) r.json.breaks = [br('一-1', true), br('一-2', true), br('一、1', true), br('二', true), br('', false)]; return r; };
   const { versionId } = e.upload(T1, e.a1); e.api.runQueue();
   assert.deepStrictEqual(e.plain(e.api.apiResult(versionId)).findings.filter((f) => f.category === '排版').map((f) => f.no), ['一-1', '一-2']);
 });
