@@ -15,7 +15,7 @@
  * 所以每一個都必須先呼叫 requireUser_()／requireAdmin_()。測試會檢查這件事。
  */
 
-const APP_VERSION = '0.4.4';
+const APP_VERSION = '0.4.5';
 
 const TZ = 'Asia/Taipei';
 const SCHOOL_NAME = '臺中市北區立人國小';
