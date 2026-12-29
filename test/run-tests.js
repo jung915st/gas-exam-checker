@@ -520,6 +520,17 @@ test('a correct exam name in the header is never "corrected" to another school y
   assert.deepStrictEqual(e.plain(e.api.apiResult(versionId)).findings.filter((f) => f.category === '標頭').map((f) => f.suggestion), ['補上座號欄位', head]);
 });
 
+test('scoring notes raised by the AI are reviewed, computed ones are not', () => {
+  const e = setup();
+  const note = { no: '一', category: '配分', severity: '建議', original: '每題1分共3分', problem: 'p', suggestion: 's', confidence: '高' };
+  const good = goodAi({ questions: [Q('一-1', { points: 30 }), Q('一-2')] });
+  e.state.ai = (b) => { const r = good(b); if (r.json.checklist) r.json.findings = [note]; return r; };
+  e.upload(T1, e.a1); e.api.runQueue();
+  const rows = e.plain(e.api.rows_('修改建議')).filter((f) => f['類別'] === '配分');
+  assert.ok(rows.length > 1);
+  rows.forEach((f) => assert.strictEqual(!!f['AI複核'], f['原文'] === note.original));
+});
+
 // ---------- 確認、回覆與定稿 ----------
 const typo = (no, problem) => ({ no, category: '錯字', severity: '必改', original: 'o' + no, problem, suggestion: 's' + no, confidence: '高' });
 /** An exam with three findings waiting for the checker */

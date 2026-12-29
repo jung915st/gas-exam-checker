@@ -272,8 +272,8 @@ function examStep_(versionId, step, ai) {
   }
 
   if (step === '複核建議') {
-    // 範圍與配分由系統計算，不需要 AI 複核
-    const list = where_(SHEET.FINDINGS, '版本ID', versionId).filter(function (f) { return ['範圍', '配分'].indexOf(f['類別']) < 0; });
+    // 範圍與配分由系統計算，不需要 AI 複核；有原文的配分意見是 AI 提的，要複核並找出重複
+    const list = where_(SHEET.FINDINGS, '版本ID', versionId).filter(function (f) { return f['類別'] !== '範圍' && (f['類別'] !== '配分' || f['原文']); });
     if (!list.length) return function () {};
     const out = callGemini_(versionId, step, reviewPrompt_(a, find_(SHEET.SESSIONS, a['場次ID']), list), media(), reviewSchema_(), ai);
     return function () {
