@@ -195,7 +195,7 @@
     <div class="card">
       <div class="row"><h2>{{ result.grade }}年級{{ result.subject }}　第 {{ result.no }} 版</h2>
         <span :class="['tag', statusClass(result.status)]" style="margin-bottom:12px">{{ result.status }}</span><button class="push" @click="closeResult">返回</button></div>
-      <div class="hint" v-if="reviewing">以下由 AI 與系統產生，可能有誤判，請對照原考卷，逐項選「保留」「修改」或「刪除」。按「送給教師」以前，命題教師看不到這些內容；刪除的項目不會給教師看。</div>
+      <div class="hint" v-if="reviewing">以下由 AI 與系統產生，可能有誤判，請對照原考卷，逐項選「保留」「修改」或「刪除」。按「送給教師」以前，命題教師看不到這些內容；刪除的項目不會給教師看，這份考卷重新檢查或上傳新版時也不再列出。</div>
       <div class="hint" v-else-if="result.status === '待教師修正'">已送給命題教師，等待回覆與修正版。</div>
       <div class="row" style="margin-top:12px">
         <button v-if="reviewing && pending" @click="keepAll" :disabled="busy">其餘 {{ pending }} 項全部保留</button>
@@ -232,7 +232,7 @@
           <button v-else @click="edit = { id: '', no: '', category: '語句', severity: '建議', original: '', problem: '', suggestion: '' }" :disabled="busy">新增建議</button>
         </div>
         <details v-if="result.rejected.length" style="margin-top:12px">
-          <summary>AI 複核後排除的意見（{{ result.rejected.length }}）</summary>
+          <summary>排除的意見：AI 複核不成立、重複，或你刪除過（{{ result.rejected.length }}）</summary>
           <div v-for="f in result.rejected" :key="f.id" style="margin-top:8px">{{ f.no || '整份' }}：{{ f.problem }}<div class="hint">排除理由：{{ f.why }}</div>
             <button v-if="reviewing" class="small" @click="decide(f, '保留')" :disabled="busy">仍要採用</button></div>
         </details>

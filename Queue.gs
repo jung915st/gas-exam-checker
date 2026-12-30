@@ -274,13 +274,20 @@ function examStep_(versionId, step, ai) {
   if (step === '複核建議') {
     // 範圍與配分由系統計算，不需要 AI 複核；有原文的配分意見是 AI 提的，要複核並找出重複
     const list = where_(SHEET.FINDINGS, '版本ID', versionId).filter(function (f) { return f['類別'] !== '範圍' && (f['類別'] !== '配分' || f['原文']); });
-    if (!list.length) return function () {};
-    const out = callGemini_(versionId, step, reviewPrompt_(a, find_(SHEET.SESSIONS, a['場次ID']), list), media(), reviewSchema_(), ai);
+    const dropped = dropped_(v);
+    const ids = list.map(function (f) { return f['建議ID']; });
+    const out = list.length ? callGemini_(versionId, step, reviewPrompt_(a, find_(SHEET.SESSIONS, a['場次ID']), list, dropped), media(), reviewSchema_(), ai) : null;
     return function () {
+      where_(SHEET.FINDINGS, '版本ID', versionId).forEach(function (f) {
+        const d = ids.indexOf(f['建議ID']) < 0 && sameDropped_(f, dropped);
+        if (d) update_(SHEET.FINDINGS, f['建議ID'], { AI複核: droppedNote_(d) });
+      });
       list.forEach(function (f, i) {
         const r = out.reviews.filter(function (x) { return x.id === i + 1; })[0] || { verdict: '不確定', reason: 'AI 沒有回答這一項' };
         const same = out.reviews.filter(function (x) { return x.id === r.duplicateOf && x.id < i + 1 && x.verdict !== '不成立'; })[0];
         const patch = same ? { AI複核: '不成立：和另一項建議重複（' + (list[same.id - 1]['題號'] || '整份') + '）' } : { AI複核: r.verdict + '：' + r.reason };
+        const old = dropped[r.droppedAs - 1];
+        if (!same && r.verdict !== '不成立' && old && sameSection_(f, old)) patch['AI複核'] = droppedNote_(old);
         if (r.verdict === '不確定') {
           patch['把握程度'] = '低';
           if (f['重要性'] === '必改') patch['重要性'] = '建議';
@@ -294,9 +301,9 @@ function examStep_(versionId, step, ai) {
     const prev = previousSent_(v);
     const old = prev ? sentFindings_(prev['版本ID']) : [];
     if (!old.length) return function () {};
-    const current = where_(SHEET.FINDINGS, '版本ID', versionId).filter(function (f) { return !isRejected_(f); });
+    const current = where_(SHEET.FINDINGS, '版本ID', versionId).filter(function (f) { return !isRejected_(f) || isDropNote_(f); });
     const out = callGemini_(versionId, step, followUpPrompt_(a, old, current), media(), followUpSchema_(), ai);
-    return function () { applyFollowUp_(versionId, old, current, out.items); };
+    return function () { applyFollowUp_(versionId, old, current, out.items, dropped_(v)); };
   }
 
   if (step === '完成') {
@@ -310,6 +317,8 @@ function examStep_(versionId, step, ai) {
 }
 
 function clearResults_(versionId) {
+  where_(SHEET.FINDINGS, '版本ID', versionId).filter(function (f) { return f['檢查者確認'] === CONFIRM.DROP; })
+    .forEach(function (f) { update_(SHEET.FINDINGS, f['建議ID'], { 版本ID: versionId + OLD_RUN }); });
   [SHEET.QUESTIONS, SHEET.FINDINGS, SHEET.CHECKLIST].forEach(function (s) { deleteWhere_(s, '版本ID', versionId); });
 }
 

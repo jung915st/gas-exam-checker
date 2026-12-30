@@ -636,6 +636,69 @@ test('the new version is compared with the last sent suggestions', () => {
   assert.throws(() => e.api.apiExamAction(e.v1, 'send'), /已被新版取代/);
 });
 
+test('suggestions the checker deleted are not listed again in later versions or reruns', () => {
+  const e = reviewed();
+  e.decide(0, '刪除');
+  const ok = (id, droppedAs = 0, verdict = '成立') => ({ id, recheck: 'r', verdict, reason: 'ok', duplicateOf: 0, droppedAs });
+  let prompt = '';
+  const run = (findings, reviews) => {
+    const good = goodAi({ findings, reviews });
+    e.state.ai = (b) => { if (b.response_format.schema.properties.reviews) prompt = JSON.stringify(b); return good(b); };
+  };
+  // the wording differs, so the AI says which one it is; another section or a wrong number is never hidden
+  run([typo('1-1', '甲換句話說'), typo('二-1', '別題'), typo('一-2', '乙問題')], [ok(1, 1), ok(2, 1), ok(3, 9)]);
+  const v2 = e.upload(T1, e.a1).versionId; e.api.runQueue();
+  const look = (v) => e.plain(e.api.apiResult(v));
+  assert.match(prompt, /檢查者刪除過的建議.*甲問題/);
+  assert.ok(!/檢查者刪除過的建議\\n.*丙問題/.test(prompt));
+  assert.deepStrictEqual(look(v2).findings.map((f) => f.problem), ['別題', '乙問題']);
+  assert.deepStrictEqual(look(v2).rejected.map((f) => [f.problem, f.why]), [['甲換句話說', '檢查者在第 1 版刪除過同樣的建議']]);
+
+  // deleted in this version, then rerun: both deletions are remembered
+  e.api.apiSaveFinding({ versionId: v2, id: look(v2).findings[0].id, confirm: '刪除' });
+  run([typo('一-1', '甲'), typo('二-1', '別題')], [ok(1, 1), ok(2, 2)]);
+  e.api.apiRerun('考卷', v2); e.api.runQueue();
+  assert.deepStrictEqual(look(v2).findings, []);
+  assert.strictEqual(look(v2).rejected.length, 2);
+
+  // using one again cancels the earlier deletion for the versions after it
+  e.api.apiSaveFinding({ versionId: v2, id: look(v2).rejected[0].id, confirm: '保留' });
+  assert.ok(!/F-/.test(look(v2).findings[0].review));
+  run([typo('一-1', '甲'), typo('二-1', '別題')], [ok(1), ok(2, 1)]);
+  const v3 = e.upload(T1, e.a1).versionId; e.api.runQueue();
+  assert.ok(!/甲問題/.test(prompt));
+  assert.deepStrictEqual(look(v3).findings.map((f) => f.problem), ['甲']);
+});
+
+test('deleted scope and score suggestions, and old ones not improved, stay hidden too', () => {
+  const e = reviewed();
+  const over = { questions: [Q('一-1', { scope: '疑似未教', reason: '理由一', text: '這是第一題的題目' }), Q('一-2', { points: 7 })], findings: [typo('一-3', '丙問題')] };
+  e.state.ai = goodAi(over);
+  e.api.apiRerun('考卷', e.v1); e.api.runQueue();
+  const look = (v) => e.plain(e.api.apiResult(v));
+  const all = look(e.v1).findings;
+  assert.ok(all.some((f) => f.category === '範圍') && all.some((f) => f.category === '配分'));
+  all.forEach((f) => e.api.apiSaveFinding({ versionId: e.v1, id: f.id, confirm: f.category === '錯字' ? '保留' : '刪除' }));
+  e.api.apiExamAction(e.v1, 'send');
+  const id = look(e.v1).findings.find((f) => f.category === '錯字').id;
+  e.as(T1, () => e.api.apiSaveReplies(e.v1, [{ id, reply: '已修正' }]));
+  over.questions[0].reason = '換一種理由'; over.findings = [];
+  over.items = [{ id: 1, seen: 's', result: '未改善', note: 'n', coveredBy: 0 }];
+  e.state.ai = goodAi(over);
+  const v2 = e.upload(T1, e.a1).versionId; e.api.runQueue();
+  assert.deepStrictEqual(look(v2).findings.map((f) => f.problem), ['上一版的建議沒有改善：丙問題']);
+  e.api.apiSaveFinding({ versionId: v2, id: look(v2).findings[0].id, confirm: '刪除' });
+  const v3 = e.upload(T1, e.a1).versionId; e.api.runQueue();
+  assert.deepStrictEqual(look(v3).findings, []);
+});
+
+test('question numbers are compared by section, in Chinese or Arabic numerals', () => {
+  const e = setup();
+  const same = (a, b) => e.api.sameSection_({ 題號: a }, { 題號: b });
+  [['四-7-3', '4-7(3)'], ['1', '一'], ['十-2', '10-1'], ['十二、3', '12-3'], ['二十-1', '20'], ['標頭', '標頭']].forEach(([a, b]) => assert.ok(same(a, b), a + b));
+  [['一-1', '二-1'], ['十一-1', '一-1'], ['標頭', '1'], ['', '1']].forEach(([a, b]) => assert.ok(!same(a, b), a + b));
+});
+
 test('recalling hides the suggestions again, and an opinion the AI dropped can be used', () => {
   const e = reviewed();
   e.api.apiKeepAll(e.v1); e.api.apiExamAction(e.v1, 'send');

@@ -22,8 +22,49 @@ function previousSent_(v) {
     .filter(function (x) { return x['送出時間'] && Number(x['版次']) < Number(v['版次']); }).pop() || null;
 }
 
+/** 重新檢查會清掉這一版的結果，檢查者刪除過的建議改記在「版本ID＋這個字尾」下面保留 */
+const OLD_RUN = '#舊';
+
+/** 檢查者在這份考卷（含先前各版）刪除過的建議；後來又改為採用的不算 */
+function dropped_(v) {
+  const no = {};
+  where_(SHEET.VERSIONS, '分派ID', v['分派ID']).forEach(function (x) { no[x['版本ID']] = x['版次']; });
+  const all = rows_(SHEET.FINDINGS).filter(function (f) { return no[f['版本ID'].replace(OLD_RUN, '')]; });
+  return all.filter(function (f) {
+    return f['檢查者確認'] === CONFIRM.DROP && !all.some(function (x) { return isSent_(x) && x['AI複核'].indexOf(f['建議ID']) >= 0; });
+  }).slice(-60).map(function (f) { return Object.assign(f, { 版次: no[f['版本ID'].replace(OLD_RUN, '')] }); });
+}
+
+/** 寫進「AI複核」的排除理由；附上被刪除那一項的 ID，檢查者改為採用時才知道是哪一項 */
+function droppedNote_(d) { return '不成立：檢查者在第 ' + d['版次'] + ' 版刪除過同樣的建議（' + d['建議ID'] + '）'; }
+function isDropNote_(f) { return f['AI複核'].indexOf('不成立：檢查者在第 ') === 0; }
+/** 給檢查者看的文字不顯示 ID */
+function reviewText_(f) { return f['AI複核'].replace(/（F-[0-9a-z]+）/g, ''); }
+
+/** 不經 AI 複核的建議（範圍、系統計算的配分、上一版沒改善）用文字比對，找出刪除過的同一項 */
+function sameDropped_(f, dropped) {
+  return dropped.filter(function (d) {
+    if (d['類別'] !== f['類別'] || d['重要性'] !== f['重要性'] || d['題號'] !== f['題號']) return false;
+    if (d['問題說明'] === f['問題說明'] && d['原文'] === f['原文']) return true;
+    // 範圍的理由由 AI 撰寫，每次措辭不同，同一題的原文開頭相同就算同一項
+    const head = squash_(f['原文']).slice(0, 6);
+    return f['類別'] === '範圍' && !!head && squash_(d['原文']).slice(0, 6) === head;
+  })[0] || null;
+}
+
+/** AI 認為相同時，再確認是同一大題，避免把別題的問題當成刪除過的 */
+function sameSection_(a, b) {
+  const key = function (f) {
+    const m = /^第?([一二三四五六七八九十]+|\d+)/.exec(f['題號']);
+    if (!m) return f['題號'];
+    const n = '一二三四五六七八九'.indexOf(m[1][m[1].length - 1]) + 1;
+    return /\d/.test(m[1]) ? Number(m[1]) : m[1].indexOf('十') < 0 ? n : (m[1].indexOf('十') ? '一二三四五六七八九'.indexOf(m[1][0]) + 1 : 1) * 10 + n;
+  };
+  return key(a) === key(b);
+}
+
 /** 寫入上一版建議的複查結果；教師說已修正但其實沒改善的，列入這一版讓檢查者決定 */
-function applyFollowUp_(versionId, old, current, items) {
+function applyFollowUp_(versionId, old, current, items, dropped) {
   const again = [];
   old.forEach(function (f, i) {
     const r = items.filter(function (x) { return x.id === i + 1; })[0] || { result: '無法判斷', note: 'AI 沒有回答這一項' };
@@ -36,7 +77,10 @@ function applyFollowUp_(versionId, old, current, items) {
     again.push(finding_(f['類別'], f['重要性'], '上一版的建議沒有改善：' + f['問題說明'],
       { no: f['題號'], original: f['原文'], suggestion: f['建議改法'], evidence: f['教材依據'], confidence: '中' }));
   });
-  appendFindings_(versionId, again);
+  // 檢查者已經刪除過的，不再因為「上一版沒有改善」而列出
+  appendFindings_(versionId, again.filter(function (f) {
+    return !sameDropped_({ 類別: f.category, 重要性: f.severity, 題號: f.no, 原文: f.original, 問題說明: f.problem }, dropped);
+  }));
 }
 
 /** 檢查者正在確認的最新一版 */

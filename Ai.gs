@@ -42,7 +42,7 @@ function solveSchema_() {
 }
 function reviewSchema_() {
   return obj_({ reviews: arr_(obj_({
-    id: { type: 'integer' }, recheck: STR, verdict: enum_(['成立', '不成立', '不確定']), reason: STR, duplicateOf: { type: 'integer' },
+    id: { type: 'integer' }, recheck: STR, verdict: enum_(['成立', '不成立', '不確定']), reason: STR, duplicateOf: { type: 'integer' }, droppedAs: { type: 'integer' },
   })) });
 }
 function followUpSchema_() {
@@ -147,7 +147,10 @@ function headerRule_(a, session) {
   return '應有的標頭：學校「' + SCHOOL_NAME + '」、評量「' + session['名稱'] + '」、' + a['年級'] + '年級、' + a['科目'] + '，並有班級、座號、姓名欄位。學年度、學期和次別以這裡寫的為準，不要用你認為的現在年份推算或更正。標頭只需要出現在第一頁，後面幾頁沒有標頭不是問題。';
 }
 
-function reviewPrompt_(a, session, findings) {
+function reviewPrompt_(a, session, findings, dropped) {
+  const line = function (f, i) {
+    return [i + 1 + '. 題號 ' + (f['題號'] || '（整份）') + '｜' + f['類別'], '原文：' + f['原文'], '問題：' + f['問題說明'], '建議：' + f['建議改法']].join('\n');
+  };
   return [COMMON_RULES, EXAM_RULES, '',
     '附件是 ' + a['年級'] + '年級' + a['科目'] + '的定期評量考卷。下面是另一位審題者的意見，其中可能有誤判。請逐條查核。',
     '- 每一條都先回到影像找出那一題，自己重新閱讀、重新計算，把過程寫在 recheck，再和意見比較，不要受原意見影響。',
@@ -156,9 +159,9 @@ function reviewPrompt_(a, session, findings) {
     '- 標頭的意見只看影像上有沒有這些內容，缺少就是成立，不要因為是出版社或通用試卷而放寬。' + headerRule_(a, session),
     '- reason 用一句話說明判斷理由。',
     '- duplicateOf：和前面某一條講的是同一題的同一個問題時，填那一條的編號，否則填 0。同一題的不同問題不算重複。',
-    '', '## 意見', findings.map(function (f, i) {
-      return [i + 1 + '. 題號 ' + (f['題號'] || '（整份）') + '｜' + f['類別'], '原文：' + f['原文'], '問題：' + f['問題說明'], '建議：' + f['建議改法']].join('\n');
-    }).join('\n\n'),
+    '- droppedAs：和下面「檢查者刪除過的建議」某一條講的是同一題、同一段文字或圖、同一個問題時，填那一條的編號，否則填 0。題目改過以後才出現的新問題、同一題的不同問題都填 0。這一項不影響 verdict，verdict 仍然只依影像判斷。',
+    '', '## 意見', findings.map(line).join('\n\n'),
+    '', '## 檢查者刪除過的建議', dropped.length ? dropped.map(line).join('\n\n') : '（沒有，droppedAs 一律填 0）',
   ].join('\n');
 }
 

@@ -340,10 +340,10 @@ function apiResult(versionId) {
     questions: questions,
     blueprint: blueprint_(unitsOf_(a['分派ID']), questions, SUBJECTS[a['科目']], settingNumber_('配分差距門檻')),
     rejected: all.filter(isRejected_).map(function (f) {
-      return { id: f['建議ID'], no: f['題號'], problem: f['問題說明'], why: f['AI複核'].replace(/^不成立：/, '') };
+      return { id: f['建議ID'], no: f['題號'], problem: f['問題說明'], why: reviewText_(f).replace(/^不成立：/, '') };
     }),
     findings: all.filter(function (f) { return !isRejected_(f); }).map(function (f) {
-      return Object.assign(findingView_(f), { confidence: f['把握程度'], confirm: f['檢查者確認'], review: f['AI複核'] });
+      return Object.assign(findingView_(f), { confidence: f['把握程度'], confirm: f['檢查者確認'], review: reviewText_(f) });
     }).sort(function (x, y) { return SEVERITIES.indexOf(x.severity) - SEVERITIES.indexOf(y.severity); }),
     checklist: where_(SHEET.CHECKLIST, '版本ID', v['版本ID']).map(function (c) {
       return { id: Number(c['項次']), text: c['項目'], result: c['結果'], note: c['說明'], by: c['檢查方式'] };
